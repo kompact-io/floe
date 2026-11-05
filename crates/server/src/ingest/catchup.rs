@@ -1,4 +1,4 @@
-//! catchup: the chunk buffer and mode switch for catch-up mode.
+//! catchup: the chunk buffer, and the switch out of the immutable phase.
 //!
 //! `Engine` accumulates many blocks' worth of UTxO changes in memory,
 //! cancelling same-chunk create+spend pairs before they ever touch disk,
@@ -14,8 +14,8 @@ use anyhow::{Result, bail};
 use rusqlite::Connection;
 use tracing::{info, instrument};
 
-use crate::ingest::decode::{DatumRow, DecodedBlock, OutputRef, ScriptRow, TxHash, Utxo};
-use crate::ingest::store::{self, BlockMeta, Mode};
+use crate::index::store::{self, BlockMeta};
+use crate::index::types::{DatumRow, DecodedBlock, OutputRef, Phase, ScriptRow, TxHash, Utxo};
 
 /// Flush trigger: whichever of the two limits is hit first. Defaults are a
 /// starting point to tune by measurement, not a result of one — there's no
@@ -230,25 +230,25 @@ impl Engine {
     }
 
     /// Idempotent and crash-safe: every step tolerates repetition, and
-    /// `meta.mode` flips last so a reader never sees a half-indexed DB
+    /// `meta.phase` flips last so a reader never sees a half-indexed DB
     /// report itself ready.
     #[instrument(skip(self, conn))]
-    pub fn switch_to_running(&mut self, conn: &mut Connection) -> Result<()> {
-        info!("switching to running mode: flushing final catch-up chunk");
+    pub fn switch_to_volatile(&mut self, conn: &mut Connection) -> Result<()> {
+        info!("switching to the volatile phase: flushing final catch-up chunk");
         self.flush(conn)?;
         store::create_secondary_indexes(conn)?;
         store::sweep(conn)?;
         // `create_secondary_indexes`/`sweep` are the single biggest write
         // burst in the process's life (4 indexes over a multi-million-row
         // `utxo` table) -- `flush`'s own checkpoint, just above, ran before
-        // either of them. Nothing in running mode calls `wal_checkpoint`
+        // either of them. Nothing in the volatile phase calls `wal_checkpoint`
         // (`store::apply`/`store::prune` don't), so without this the WAL
         // left behind by that burst sits unchecked for the rest of the
         // process's life. Confirmed live: an otherwise-idle instance's WAL
-        // was still exactly its post-index-build size 40s into running mode.
+        // was still exactly its post-index-build size 40s into the volatile phase.
         store::wal_checkpoint(conn)?;
-        store::set_mode(conn, Mode::Running)?;
-        info!("switched to running mode");
+        store::set_phase(conn, Phase::Volatile)?;
+        info!("switched to the volatile phase");
         Ok(())
     }
 }
@@ -256,8 +256,8 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ingest::decode::{DatumKind, TxRow};
-    use crate::ingest::store::Mode;
+    use crate::index::types::Phase;
+    use crate::index::types::{DatumKind, TxRow};
     use proptest::prelude::*;
     use rusqlite::OptionalExtension;
     use std::collections::VecDeque;
@@ -514,7 +514,7 @@ mod tests {
     }
 
     #[test]
-    fn switch_to_running_is_idempotent_across_a_simulated_crash() {
+    fn switch_to_volatile_is_idempotent_across_a_simulated_crash() {
         let mut conn = fresh_db();
         let mut engine = Engine::new(store::tip(&conn).unwrap());
 
@@ -529,14 +529,14 @@ mod tests {
         // indexes, but stop before the sweep and the mode flip land.
         engine.flush(&mut conn).unwrap();
         store::create_secondary_indexes(&conn).unwrap();
-        assert_eq!(store::get_mode(&conn).unwrap(), Mode::Catchup);
+        assert_eq!(store::get_phase(&conn).unwrap(), Phase::Immutable);
 
         // "Restart": call the full switch again. It must finish correctly
         // rather than erroring on the already-created indexes or the
         // already-flushed (now empty) chunk.
-        engine.switch_to_running(&mut conn).unwrap();
+        engine.switch_to_volatile(&mut conn).unwrap();
 
-        assert_eq!(store::get_mode(&conn).unwrap(), Mode::Running);
+        assert_eq!(store::get_phase(&conn).unwrap(), Phase::Volatile);
         let index_count: u64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='utxo_pay'",
@@ -548,8 +548,8 @@ mod tests {
         assert_eq!(snapshot(&conn), vec![(r, 1, None)]);
 
         // Calling it again (e.g. a second spurious restart) must still be a no-op.
-        engine.switch_to_running(&mut conn).unwrap();
-        assert_eq!(store::get_mode(&conn).unwrap(), Mode::Running);
+        engine.switch_to_volatile(&mut conn).unwrap();
+        assert_eq!(store::get_phase(&conn).unwrap(), Phase::Volatile);
     }
 
     #[test]
@@ -561,7 +561,7 @@ mod tests {
         engine
             .apply_block(meta1, &decoded_block(&[], &[]), None)
             .unwrap();
-        engine.switch_to_running(&mut conn).unwrap();
+        engine.switch_to_volatile(&mut conn).unwrap();
 
         // The running-mode path (a separate writer entirely) must see the
         // checkpoint the engine left behind and accept the next block.
@@ -570,9 +570,9 @@ mod tests {
         assert_eq!(store::tip(&conn).unwrap().unwrap().0, 2);
     }
 
-    /// A catch-up-origin UTxO is untouched by `switch_to_running` (catch-up
+    /// A catch-up-origin UTxO is untouched by `switch_to_volatile` (catch-up
     /// never writes `spent_slot` — a same-chunk spend cancels in memory, a
-    /// cross-chunk one hard-deletes), but once spent in running mode and
+    /// cross-chunk one hard-deletes), but once spent in the volatile phase and
     /// aged past `k` blocks, `prune` removes it as normal.
     #[test]
     fn catchup_created_utxo_is_prunable_once_spent_and_aged_in_running_mode() {
@@ -587,7 +587,7 @@ mod tests {
         engine
             .apply_block(meta1, &decoded_block(&[r], &[]), None)
             .unwrap();
-        engine.switch_to_running(&mut conn).unwrap();
+        engine.switch_to_volatile(&mut conn).unwrap();
 
         assert_eq!(
             spent_slot_of(&conn, r),
@@ -646,7 +646,7 @@ mod tests {
         /// Flushing at arbitrary points must land on the same TIP SET
         /// (unspent refs) as the plain model. Full row history isn't
         /// compared: an intra-chunk create-then-spend never reaches disk
-        /// in catch-up, but running mode keeps it with `spent_slot` set —
+        /// in catch-up, but the volatile phase keeps it with `spent_slot` set —
         /// the two only need to agree on what's live at the end.
         #[test]
         fn chunked_apply_matches_model_tip_set_regardless_of_flush_points(

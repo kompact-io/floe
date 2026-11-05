@@ -1,15 +1,15 @@
 //! query: read-only lookups against the index.
 //!
-//! Every lookup except `by_ref` requires running mode: catch-up has no
+//! Every lookup except `by_ref` requires the volatile phase: catch-up has no
 //! secondary indexes and a mid-flight tip set, so callers get "not ready"
-//! instead. Use `open_reader` for a short-lived connection per
+//! instead. Use `crate::index::open_reader` for a short-lived connection per
 //! request/batch — a long-lived reader blocks WAL checkpoints.
 
 use anyhow::Result;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use crate::ingest::decode::{OutputRef, ScriptLang, TxHash};
-use crate::ingest::store::{self, Mode};
+use crate::index::store::{self};
+use crate::index::types::{OutputRef, Phase, ScriptLang, TxHash};
 
 /// Distinguish with `err.downcast_ref::<NotReady>()`, e.g. to map to a 503.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,7 +19,7 @@ impl std::fmt::Display for NotReady {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "index is still in catch-up mode; only by-ref lookups are available"
+            "index is still in the immutable phase; only by-ref lookups are available"
         )
     }
 }
@@ -27,7 +27,7 @@ impl std::fmt::Display for NotReady {
 impl std::error::Error for NotReady {}
 
 fn require_running(conn: &Connection) -> Result<()> {
-    if store::get_mode(conn)? != Mode::Running {
+    if store::get_phase(conn)? != Phase::Volatile {
         return Err(NotReady.into());
     }
     Ok(())
@@ -596,7 +596,7 @@ pub enum PointCheck {
     Stale(StaleReason),
 }
 
-/// Requires running mode (like every other secondary-index-backed
+/// Requires the volatile phase (like every other secondary-index-backed
 /// lookup): during catch-up, `block` rows only exist per chunk
 /// checkpoint, not per block, so a point check made mid-catch-up
 /// could misjudge a perfectly canonical hash as stale/rolled-back
@@ -650,28 +650,12 @@ pub fn check_point(
     }))
 }
 
-/// One per request or small batch; don't hold it open (blocks WAL
-/// checkpoints).
-///
-/// `SQLITE_OPEN_URI`: harmless for a plain path (SQLite only treats a
-/// filename as a URI if it starts with `file:`), but needed if
-/// `db_path` is ever a `file:...?vfs=<name>` URI selecting a
-/// non-default VFS.
-pub fn open_reader(db_path: &str) -> Result<Connection> {
-    let conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-    )?;
-    conn.pragma_update(None, "query_only", true)?;
-    Ok(conn)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::store::{self, BlockMeta};
+    use crate::index::types::{DatumKind, DatumRow, DecodedBlock, ScriptRow, TxRow, Utxo};
     use crate::ingest::catchup::Engine;
-    use crate::ingest::decode::{DatumKind, DatumRow, DecodedBlock, ScriptRow, TxRow, Utxo};
-    use crate::ingest::store::{self, BlockMeta};
 
     fn fresh_db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
@@ -679,9 +663,9 @@ mod tests {
         conn
     }
 
-    fn switch_to_running(conn: &mut Connection) {
+    fn switch_to_volatile(conn: &mut Connection) {
         Engine::new(store::tip(conn).unwrap())
-            .switch_to_running(conn)
+            .switch_to_volatile(conn)
             .unwrap();
     }
 
@@ -705,7 +689,7 @@ mod tests {
     #[test]
     fn by_ref_works_in_catchup_but_other_lookups_report_not_ready() {
         let conn = fresh_db();
-        assert_eq!(store::get_mode(&conn).unwrap(), Mode::Catchup);
+        assert_eq!(store::get_phase(&conn).unwrap(), Phase::Immutable);
 
         let r = OutputRef {
             tx_hash: [0x01; 32],
@@ -784,7 +768,7 @@ mod tests {
             ],
             scripts: vec![ScriptRow {
                 hash: script_hash,
-                lang: crate::ingest::decode::ScriptLang::Native,
+                lang: crate::index::types::ScriptLang::Native,
                 cbor: script_cbor.clone(),
             }],
         };
@@ -800,7 +784,7 @@ mod tests {
             None,
         )
         .unwrap();
-        switch_to_running(&mut conn);
+        switch_to_volatile(&mut conn);
 
         let got = |b: u8| {
             by_ref(
@@ -827,7 +811,7 @@ mod tests {
             got(0x04).script,
             Some(ResolvedScript {
                 hash: script_hash,
-                lang: crate::ingest::decode::ScriptLang::Native,
+                lang: crate::index::types::ScriptLang::Native,
                 cbor: script_cbor
             })
         );
@@ -861,7 +845,7 @@ mod tests {
             None,
         )
         .unwrap();
-        switch_to_running(&mut conn);
+        switch_to_volatile(&mut conn);
 
         let mut seen = Vec::new();
         let mut after = None;
@@ -928,7 +912,7 @@ mod tests {
             None,
         )
         .unwrap();
-        switch_to_running(&mut conn);
+        switch_to_volatile(&mut conn);
 
         let enterprise_only = by_credentials(&conn, pay_hash, None, None, None, 10).unwrap();
         assert_eq!(enterprise_only.len(), 1);
@@ -986,7 +970,7 @@ mod tests {
             None,
         )
         .unwrap();
-        switch_to_running(&mut conn);
+        switch_to_volatile(&mut conn);
 
         assert!(
             by_pay_hash(&conn, [0x42; 28], None, None, 10)

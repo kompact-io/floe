@@ -1,24 +1,25 @@
-//! sync: chainsync + blockfetch client, wired to `decode`, `store` and
-//! `catchup`.
+//! sync: chainsync + blockfetch client, wired to `decode`,
+//! `crate::index::store` and `catchup`.
 //!
 //! Chain-sync and block-fetch alike go entirely through `floe_n2n`'s
-//! amaru-protocols/amaru-pure-stage based client (real CIP-0164 pipelining,
-//! which pallas-network's lock-step `Client` cannot do -- see
-//! `plan-amaru-migration.md`). `pallas-network` is no longer a dependency of
-//! `floe-server`'s production path at all: the one place it used to survive,
-//! `fetch_header_via_blockfetch` (a one-shot bootstrap used only when
-//! there's no cached resume header yet), now goes through
-//! `floe_n2n::single_fetch::fetch_block` -- a blockfetch-only dial that
-//! skips chain-sync entirely, since chain-sync has no equivalent bootstrap
-//! (it needs a `ChainStore` resume point to even start, which is exactly
-//! what's missing here).
+//! amaru-protocols/amaru-pure-stage based client (real CIP-0164
+//! pipelining). `floe_n2n` is protocol only -- it decides nothing about
+//! when to reconnect or where to resume from; both of those live here.
+//!
+//! Resuming is the index's own job rather than a point handed across that
+//! boundary: amaru's chain-sync initiator samples its `FindIntersect`
+//! candidates from whatever `ChainStore` it's given, and
+//! `crate::index::chain` answers them from the `block` table. That
+//! replaced a single cached header, which is why a reorg past that one
+//! header used to kill chain-sync outright.
 
-use std::net::ToSocketAddrs;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 
 use amaru_kernel::cardano::block::Block;
 use amaru_kernel::cardano::header::Header;
-use amaru_kernel::{IsHeader, NetworkMagic, Point};
+use amaru_kernel::{IsHeader, NetworkMagic, NetworkPoint, Point};
+use amaru_ouroboros_traits::stores::chain_store::{BaseReadChainStore, ChainStore};
 use anyhow::{Result, anyhow, bail};
 use floe_n2n::client::Client;
 use floe_n2n::pipeline::HeaderEvent;
@@ -27,13 +28,15 @@ use tokio::sync::mpsc;
 use tracing::{info, instrument, warn};
 
 use crate::health::Health;
+use crate::index::chain::IndexChainStore;
+use crate::index::store::{self, BlockMeta};
+use crate::index::types::{DecodedBlock, Phase};
 use crate::ingest::catchup::{self, ChunkConfig};
-use crate::ingest::decode::{self, DecodedBlock};
-use crate::ingest::store::{self, BlockMeta, Mode};
+use crate::ingest::decode;
 
 /// jemalloc only returns a chunk to the OS once it's entirely free. Catch-up's
 /// chunk buffer (see `catchup::ChunkConfig`, up to 256MiB) spreads its
-/// allocations across many chunks; running mode's own small long-lived
+/// allocations across many chunks; the volatile phase's own small long-lived
 /// allocations (e.g. per-request SQLite connections) can end up pinning a
 /// few slots in each one indefinitely, so none of them are ever fully free
 /// and none get returned, even once the live working set has shrunk back
@@ -70,18 +73,18 @@ pub enum Event {
 
 /// Catch-up while `depth > k + margin`; mainnet k = 2160. `batch_size`
 /// bounds how many headers `fetch_loop` buffers per `fetch_range` call.
-/// `prune_interval` is how often (in applied blocks) running mode calls
+/// `prune_interval` is how often (in applied blocks) the volatile phase calls
 /// `store::prune(conn, k)`.
 #[derive(Debug, Clone, Copy)]
-pub struct ModeConfig {
+pub struct SyncConfig {
     pub k: u64,
     pub margin: u64,
     pub batch_size: usize,
     pub prune_interval: u64,
 }
 
-impl ModeConfig {
-    pub fn catchup_depth(&self) -> u64 {
+impl SyncConfig {
+    pub fn volatile_depth(&self) -> u64 {
         self.k + self.margin
     }
 }
@@ -90,7 +93,7 @@ fn depth(peer_tip_block_no: u64, block_no: u64) -> u64 {
     peer_tip_block_no.saturating_sub(block_no)
 }
 
-impl Default for ModeConfig {
+impl Default for SyncConfig {
     fn default() -> Self {
         Self {
             k: 2160,
@@ -115,132 +118,122 @@ struct PendingHeader {
 /// restarts: unlike a `cardano-node` that's always near its own live tip,
 /// amaru persists state and resumes from an earlier point in its own
 /// history, then chainsyncs back up to where it left off from its own
-/// peers. Our resume point (floe's last checkpoint) can easily be ahead of
-/// that for a while. `Client::connect_with_retry` (not this module) retries
-/// by reconnecting from scratch -- `amaru-protocols`' chain-sync initiator
-/// has no "retry `FindIntersect` on this same connection" primitive, unlike
-/// `pallas_network`'s `Client`.
+/// peers. Our resume point (floe's own tip) can easily be ahead of that
+/// for a while. `connect_with_retry` (below) retries by reconnecting from
+/// scratch -- `amaru-protocols`' chain-sync initiator has no "retry
+/// `FindIntersect` on this same connection" primitive.
 const INTERSECT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 /// ~2 minutes at `INTERSECT_RETRY_DELAY` -- long enough for a peer to
 /// chainsync back up to a reasonably recent point after a restart, not
 /// so long that a genuinely wrong/unreachable resume point hangs
 /// silently forever.
 const MAX_INTERSECT_RETRIES: u32 = 60;
+/// How long a single dial may take before giving up on it. A policy
+/// choice, so it lives here rather than in `floe-n2n`.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// One-shot bootstrap: fetch the header at `(slot, hash)` via
-/// `floe_n2n::single_fetch` (chain-sync never hands back the intersection
-/// point's own content, only blocks after it -- see `floe_n2n`'s
-/// `dial_peer` example, which uses the identical pattern). Only called
-/// when `store::get_resume_header` found nothing cached.
-async fn fetch_header_via_blockfetch(
-    addr: &str,
+/// A header's own point: slot + hash + block height.
+fn point_of(header: &Header) -> Point {
+    Point::new(
+        NetworkPoint::Specific(header.slot(), header.hash()),
+        header.block_height(),
+    )
+}
+
+/// One dial, plus the first chain-sync event it yields. That event has to
+/// be looked at here -- it's the only way to see `IntersectNotFound` -- so
+/// it's handed back rather than dropped.
+async fn dial(
+    socket_addr: SocketAddr,
     magic: u64,
-    slot: u64,
-    hash: [u8; 32],
-) -> Result<Header> {
-    let socket_addr = addr
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| anyhow!("could not resolve {addr}"))?;
-    let point = Point::Specific(slot.into(), hash.into(), 0u64.into());
-    let block =
-        floe_n2n::single_fetch::fetch_block(socket_addr, NetworkMagic::from(magic), point).await?;
-    Ok(block.header)
+    chain: &Arc<dyn ChainStore>,
+) -> Result<(Client, HeaderEvent)> {
+    let mut client = Client::connect(
+        socket_addr,
+        NetworkMagic::from(magic),
+        chain.clone(),
+        CONNECT_TIMEOUT,
+    )
+    .await?;
+    let first = client.next_header().await?;
+    Ok((client, first))
 }
 
-/// Where to resume chain-sync from, resolved once before the fetch loop
-/// starts.
-pub(crate) enum Resume {
-    Header(Box<Header>),
-    Origin,
-}
-
-/// Prefers the cached header (`store::get_resume_header`); falls back to
-/// `fetch_header_via_blockfetch` using `store::tip`'s `(slot, hash)` if
-/// nothing's cached yet; `Resume::Origin` only for a DB with no tip at all (no
-/// `--seed`, never synced).
-async fn resolve_resume(addr: &str, magic: u64, conn: &Connection) -> Result<Resume> {
-    if let Some(bytes) = store::get_resume_header(conn)? {
-        let header: Header = amaru_kernel::cbor::decode(&bytes)?;
-        return Ok(Resume::Header(Box::new(header)));
-    }
-    match store::tip(conn)? {
-        None => Ok(Resume::Origin),
-        Some((slot, hash)) => {
-            info!(
-                slot,
-                hash = hex::encode(hash),
-                "no cached resume header -- fetching one via floe_n2n::single_fetch"
-            );
-            let header = fetch_header_via_blockfetch(addr, magic, slot, hash).await?;
-            Ok(Resume::Header(Box::new(header)))
+/// Dial, reconnecting from scratch for as long as the peer answers
+/// `IntersectNotFound` -- the "peer hasn't caught up to our resume point
+/// yet" case `INTERSECT_RETRY_DELAY` exists for.
+async fn connect_with_retry(
+    socket_addr: SocketAddr,
+    magic: u64,
+    chain: &Arc<dyn ChainStore>,
+    max_retries: u32,
+) -> Result<(Client, HeaderEvent)> {
+    let mut last_tip_block_no = 0;
+    for attempt in 1..=max_retries {
+        match dial(socket_addr, magic, chain).await? {
+            (_, HeaderEvent::IntersectNotFound { tip_block_no }) => {
+                last_tip_block_no = tip_block_no;
+                warn!(
+                    attempt,
+                    tip_block_no,
+                    "intersect not found -- peer hasn't caught up to our resume point yet; \
+                     reconnecting"
+                );
+                tokio::time::sleep(INTERSECT_RETRY_DELAY).await;
+            }
+            found => return Ok(found),
         }
     }
+    bail!(
+        "peer never caught up to our resume point after {max_retries} attempts (peer tip \
+         block_no={last_tip_block_no})"
+    )
 }
 
-/// `resolve_resume` can hand back a point the peer doesn't have at all --
-/// not the "peer hasn't caught up to our resume point yet" case
-/// `Client::connect_with_retry`'s long retry budget exists for (see its
-/// module doc), but a genuine orphan: our last-applied block was rolled
-/// back by a reorg this node never locally observed (e.g. its connection
-/// dropped at the wrong moment, or it crashed between a `RollBackward`
-/// and the `RollForward` that would have overwritten `resume_header`
-/// again). The two cases are told apart by the peer's own reported tip on
-/// `IntersectNotFound`: "still catching up" means that tip is behind our
-/// resume point; "orphaned" means it's already past it, since a peer
-/// that's already ahead of our point and still doesn't have it never
-/// will.
+/// The index's own tip can be a point the peer doesn't have at all -- not
+/// the "hasn't caught up yet" case above, but a genuine orphan: our
+/// last-applied block was rolled back by a reorg this node never locally
+/// observed (e.g. its connection dropped at the wrong moment).
 ///
-/// One probe connection (`PROBE_RETRIES`, not the long budget) decides
-/// which case this is. On a confirmed orphan, roll back one block at a
-/// time via `store::rollback` -- the same call a real `RollBackward`
-/// would make, which also clears the now-invalid cached `resume_header`
-/// (see its doc) -- and re-probe, bounded by `cfg.catchup_depth()` (k +
-/// margin): the same depth `apply_loop`'s `Event::Rollback` arm already
-/// assumes no real rollback can exceed once in `Mode::Running`. Going
-/// further than that locally would mean the chain has diverged beyond
-/// that assumption entirely, so it's a hard error instead of something to
-/// keep silently rolling back through.
+/// The two are told apart by the peer's own reported tip on
+/// `IntersectNotFound`: "still catching up" means that tip is behind
+/// ours; "orphaned" means it is already past it, since a peer already
+/// ahead of our point and still lacking it never will have it.
 ///
-/// Costs one extra connect-and-probe on every call, including the common
-/// case where the first point is already fine -- a deliberate trade for
-/// not needing `fetch_loop`/`Client` to accept a pre-connected client
-/// instead of re-deriving one from `Resume`.
-const PROBE_RETRIES: u32 = 1;
-
-#[instrument(skip(conn, cfg), fields(addr, magic))]
-async fn resolve_resume_with_recovery(
+/// The index now offers a whole exponentially-spaced ladder of intersect
+/// candidates (`index::chain`'s `sample_ancestor_points`) rather than one
+/// point, so the peer picks a deep common ancestor by itself and a true
+/// orphan is rare. On a confirmed one, roll back a block at a time via
+/// `store::rollback` -- the same call a real `RollBackward` makes -- and
+/// re-probe, bounded by `cfg.volatile_depth()` (k + margin): the same depth
+/// `apply_loop`'s `Event::Rollback` arm assumes no real rollback can
+/// exceed in `Phase::Volatile`. Beyond that the chain has diverged past that
+/// assumption entirely, so it's a hard error rather than something to keep
+/// silently rolling back through.
+#[instrument(skip(chain, conn, cfg), fields(addr, magic))]
+async fn recover_resume_point(
     addr: &str,
     magic: u64,
+    chain: &Arc<dyn ChainStore>,
     conn: &mut Connection,
-    cfg: ModeConfig,
-) -> Result<Resume> {
+    cfg: SyncConfig,
+) -> Result<()> {
     let socket_addr = addr
         .to_socket_addrs()?
         .next()
         .ok_or_else(|| anyhow!("could not resolve {addr}"))?;
     let mut rolled_back = 0u64;
     loop {
-        let resume = resolve_resume(addr, magic, conn).await?;
-        let header = match &resume {
-            Resume::Header(h) => h.as_ref(),
-            // Nothing cached or committed to roll back from.
-            Resume::Origin => return Ok(resume),
-        };
-        let our_block_no = header.block_height().as_u64();
-        match Client::connect_with_retry(
-            socket_addr,
-            NetworkMagic::from(magic),
-            Some(header),
-            INTERSECT_RETRY_DELAY,
-            PROBE_RETRIES,
-        )
-        .await
-        {
-            Ok(_client) => return Ok(resume),
-            Err(floe_n2n::error::Error::NeverCaughtUp {
-                peer_tip_block_no, ..
-            }) if peer_tip_block_no >= our_block_no => {
+        let our_tip = chain.get_best_chain_tip();
+        if matches!(our_tip, Point::Origin) {
+            // Nothing committed to roll back from.
+            return Ok(());
+        }
+        let our_block_no = our_tip.block_height().as_u64();
+        match dial(socket_addr, magic, chain).await {
+            Ok((_, HeaderEvent::IntersectNotFound { tip_block_no }))
+                if tip_block_no >= our_block_no =>
+            {
                 let Some(prev_slot) = store::previous_tip_slot(conn)? else {
                     bail!(
                         "resume point (block_no={our_block_no}) not found on peer, and no \
@@ -250,22 +243,22 @@ async fn resolve_resume_with_recovery(
                 store::rollback(conn, prev_slot)?;
                 rolled_back += 1;
                 anyhow::ensure!(
-                    rolled_back <= cfg.catchup_depth(),
+                    rolled_back <= cfg.volatile_depth(),
                     "resume point still not found on peer after locally rolling back \
                      {rolled_back} blocks (> k+margin={}) -- chain state has likely diverged \
                      beyond reorg-safety assumptions; needs manual investigation",
-                    cfg.catchup_depth()
+                    cfg.volatile_depth()
                 );
                 warn!(
                     rolled_back,
                     prev_slot, "resume point orphaned -- rolled back one block and retrying"
                 );
             }
-            // Either the peer's tip is still behind our point (ordinary
-            // "hasn't caught up yet") or some unrelated connect error --
-            // both are `fetch_loop`'s own `connect_with_retry` call's job,
-            // with its full retry budget.
-            Err(_) => return Ok(resume),
+            // Either the peer's tip is still behind ours (ordinary "hasn't
+            // caught up yet") or some unrelated connect error -- both are
+            // `fetch_loop`'s own `connect_with_retry` call's job, with its
+            // full retry budget.
+            _ => return Ok(()),
         }
     }
 }
@@ -319,35 +312,32 @@ async fn flush_pending(
 /// error occurs. While still deep, headers are batched up to
 /// `cfg.batch_size` per `fetch_bodies` call; near the tip, each block is
 /// fetched as soon as its header arrives, with no buffering delay.
-#[instrument(skip(resume, tx, cfg), fields(addr, magic))]
+#[instrument(skip(chain, tx, cfg), fields(addr, magic))]
 pub(crate) async fn fetch_loop(
     addr: &str,
     magic: u64,
-    resume: Resume,
+    chain: Arc<dyn ChainStore>,
     tx: mpsc::Sender<Event>,
-    cfg: ModeConfig,
+    cfg: SyncConfig,
 ) -> Result<()> {
-    let resume_header = match &resume {
-        Resume::Header(h) => Some(h.as_ref()),
-        Resume::Origin => None,
-    };
     let socket_addr = addr
         .to_socket_addrs()?
         .next()
         .ok_or_else(|| anyhow!("could not resolve {addr}"))?;
-    let mut client = Client::connect_with_retry(
-        socket_addr,
-        NetworkMagic::from(magic),
-        resume_header,
-        INTERSECT_RETRY_DELAY,
-        MAX_INTERSECT_RETRIES,
-    )
-    .await?;
+    let (mut client, first) =
+        connect_with_retry(socket_addr, magic, &chain, MAX_INTERSECT_RETRIES).await?;
 
+    // `connect_with_retry` had to look at the first event to tell
+    // `IntersectNotFound` apart from a real one -- don't drop it.
+    let mut queued = Some(first);
     let mut pending: Vec<PendingHeader> = Vec::new();
 
     loop {
-        match client.next_header().await? {
+        let event = match queued.take() {
+            Some(event) => event,
+            None => client.next_header().await?,
+        };
+        match event {
             HeaderEvent::RollBackward { point, .. } => {
                 // Any buffered-but-not-yet-fetched headers are upstream of
                 // nothing we've emitted, so they're simply discarded.
@@ -361,7 +351,7 @@ pub(crate) async fn fetch_loop(
                 header,
                 tip_block_no,
             } => {
-                let point = floe_n2n::resume::point_of(&header);
+                let point = point_of(&header);
                 let slot = point.slot().as_u64();
                 let hash: [u8; 32] = *header.hash();
                 let prev_hash: [u8; 32] = *header
@@ -377,7 +367,7 @@ pub(crate) async fn fetch_loop(
                 };
 
                 let depth = depth(tip_block_no, block_no);
-                let still_deep = depth > cfg.catchup_depth();
+                let still_deep = depth > cfg.volatile_depth();
 
                 pending.push(PendingHeader {
                     point,
@@ -417,13 +407,13 @@ pub fn apply_loop(
     conn: &mut Connection,
     mut rx: mpsc::Receiver<Event>,
     max_blocks: Option<u64>,
-    cfg: ModeConfig,
+    cfg: SyncConfig,
     health: Option<&Health>,
 ) -> Result<ApplyStats> {
     let mut stats = ApplyStats::default();
-    let mut mode = store::get_mode(conn)?;
+    let mut phase = store::get_phase(conn)?;
     let mut engine =
-        (mode == Mode::Catchup).then(|| catchup::Engine::new(store::tip(conn).unwrap()));
+        (phase == Phase::Immutable).then(|| catchup::Engine::new(store::tip(conn).unwrap()));
     let chunk_cfg = ChunkConfig::default();
     let mut blocks_since_prune = 0u64;
     let mut blocks_since_progress_log = 0u64;
@@ -440,22 +430,26 @@ pub fn apply_loop(
             } => {
                 let depth = depth(peer_tip_block_no, block_no);
 
-                if mode == Mode::Catchup && depth <= cfg.catchup_depth() {
-                    let mut eng = engine.take().expect("engine present while mode is Catchup");
-                    eng.switch_to_running(conn)?;
-                    mode = Mode::Running;
+                if phase == Phase::Immutable && depth <= cfg.volatile_depth() {
+                    let mut eng = engine
+                        .take()
+                        .expect("engine present while phase is Immutable");
+                    eng.switch_to_volatile(conn)?;
+                    phase = Phase::Volatile;
                     info!(
                         slot = meta.slot,
-                        depth, "caught up, switched to running mode"
+                        depth, "caught up, switched to the volatile phase"
                     );
                     jemalloc_purge_all_arenas();
                 }
 
-                match mode {
-                    Mode::Catchup => {
+                match phase {
+                    // `get_phase` never yields `Seeding`: it describes a
+                    // process that has not written anything yet.
+                    Phase::Seeding | Phase::Immutable => {
                         let eng = engine
                             .as_mut()
-                            .expect("engine present while mode is Catchup");
+                            .expect("engine present while phase is Immutable");
                         eng.apply_block(meta, &decoded, Some(&header_cbor))?;
                         if eng.should_flush(&chunk_cfg) {
                             eng.flush(conn)?;
@@ -473,7 +467,7 @@ pub fn apply_loop(
                             blocks_since_progress_log = 0;
                         }
                     }
-                    Mode::Running => {
+                    Phase::Volatile => {
                         store::apply(conn, &meta, &decoded, Some(&header_cbor))?;
                         blocks_since_prune += 1;
                         if blocks_since_prune >= cfg.prune_interval {
@@ -488,7 +482,7 @@ pub fn apply_loop(
                 stats.peer_tip_block_no = peer_tip_block_no;
                 if let Some(h) = health {
                     h.record_apply(
-                        mode,
+                        phase,
                         meta.slot,
                         block_no,
                         meta.hash,
@@ -499,13 +493,13 @@ pub fn apply_loop(
                 }
             }
             Event::Rollback { slot } => {
-                match mode {
+                match phase {
                     // Catch-up blocks are already deeper than k+margin, so
                     // no real rollback can reach them; the only
                     // RollBackward catch-up sees is the initial
                     // find_intersect correction.
-                    Mode::Catchup => {}
-                    Mode::Running => {
+                    Phase::Seeding | Phase::Immutable => {}
+                    Phase::Volatile => {
                         warn!(to_slot = slot, "rollback");
                         store::rollback(conn, slot)?;
                     }
@@ -534,22 +528,26 @@ pub fn apply_loop(
 pub async fn run(
     addr: String,
     magic: u64,
+    db_path: &str,
     mut conn: Connection,
     max_blocks: Option<u64>,
-    cfg: ModeConfig,
+    cfg: SyncConfig,
     health: Option<Arc<Health>>,
 ) -> Result<(ApplyStats, Connection)> {
     let (tx, rx) = mpsc::channel(32);
 
-    // Resolve the resume point (cached header, bootstrap fetch, or Origin)
-    // up front, on `conn`, before it moves into the blocking apply task
-    // below -- `fetch_loop` itself never touches the DB. Validates (and,
-    // if needed, locally recovers) the point against the peer here too --
-    // see `resolve_resume_with_recovery`'s doc -- since `conn` isn't
-    // available to roll back on once it moves into `apply_task`.
-    let resume = resolve_resume_with_recovery(&addr, magic, &mut conn, cfg).await?;
+    // The index *is* the resume point: amaru's chain-sync initiator samples
+    // its own `FindIntersect` candidates from this store (see
+    // `crate::index::chain`), so there's nothing to resolve up front.
+    let chain: Arc<dyn ChainStore> = Arc::new(IndexChainStore::new(db_path));
 
-    // `Client::connect_with_retry`'s future isn't `Send` (amaru-pure-stage
+    // Validate that point against the peer here, while `conn` is still
+    // ours -- `recover_resume_point` may need to roll back, and `conn`
+    // isn't available once it moves into `apply_task` below. `fetch_loop`
+    // itself never touches the DB.
+    recover_resume_point(&addr, magic, &chain, &mut conn, cfg).await?;
+
+    // `Client::connect`'s future isn't `Send` (amaru-pure-stage
     // internals), so it can't be `tokio::spawn`'d like `fetch_loop` used to
     // be with pallas-network. Run it directly on this task instead, joined
     // with the (separately-spawned, since it's blocking) apply task --
@@ -559,7 +557,7 @@ pub async fn run(
         let stats = apply_loop(&mut conn, rx, max_blocks, cfg, health.as_deref());
         stats.map(|s| (s, conn))
     });
-    let fetch_fut = fetch_loop(&addr, magic, resume, tx, cfg);
+    let fetch_fut = fetch_loop(&addr, magic, chain, tx, cfg);
 
     let (apply_result, fetch_result) = tokio::join!(apply_task, fetch_fut);
     let stats = apply_result??;

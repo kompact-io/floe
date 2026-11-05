@@ -19,9 +19,10 @@ use rayon::prelude::*;
 use rusqlite::Connection;
 use tracing::{info, instrument};
 
-use crate::ingest::decode::{self, DatumKind, DatumRow, OutputRef, ScriptLang, ScriptRow, Utxo};
+use crate::index::store::{self, BlockMeta};
+use crate::index::types::{DatumKind, DatumRow, OutputRef, ScriptLang, ScriptRow, Utxo};
+use crate::ingest::decode;
 use crate::ingest::mempack::{self, Datum, ScriptRef};
-use crate::ingest::store::{self, BlockMeta};
 use crate::ingest::tvar;
 
 /// Row-count chunk size for the bulk load. No byte ceiling: unlike live
@@ -75,7 +76,7 @@ pub fn run(reader: impl Read, conn: &mut Connection, anchor: (u64, [u8; 32])) ->
     // (`wipe_for_reseed` above, gated on `meta.seed` never having been
     // set) rather than resuming -- there's no partial state to protect
     // with `synchronous=NORMAL`'s extra fsync here. Both are restored
-    // below regardless of outcome, since catch-up/running mode do rely
+    // below regardless of outcome, since the immutable/volatile phases do rely
     // on them.
     conn.pragma_update(None, "foreign_keys", false)?;
     conn.pragma_update(None, "synchronous", "OFF")?;
@@ -371,7 +372,7 @@ fn decode_entry(tx_hash: [u8; 32], ix: u16, val: &[u8]) -> Result<Option<SeedEnt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ingest::decode::ScriptLang;
+    use crate::index::types::ScriptLang;
 
     fn fresh_db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
@@ -628,7 +629,7 @@ mod tests {
             block_no: Some(1_001),
         };
         engine
-            .apply_block(next, &crate::ingest::decode::DecodedBlock::default(), None)
+            .apply_block(next, &crate::index::types::DecodedBlock::default(), None)
             .expect("the block after the anchor must chain onto the seed's checkpoint");
 
         let bad = BlockMeta {
@@ -640,7 +641,7 @@ mod tests {
         let mut engine2 = Engine::new(store::tip(&conn).unwrap());
         assert!(
             engine2
-                .apply_block(bad, &crate::ingest::decode::DecodedBlock::default(), None)
+                .apply_block(bad, &crate::index::types::DecodedBlock::default(), None)
                 .is_err()
         );
     }

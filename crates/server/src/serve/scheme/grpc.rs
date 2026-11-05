@@ -37,7 +37,7 @@ use floe_dto_grpc::floe::v1::query as q;
 use floe_dto_grpc::floe::v1::submit::submit_service_server::SubmitServiceServer;
 use q::query_service_server::{QueryService, QueryServiceServer};
 
-use crate::ingest::decode::OutputRef;
+use crate::index::types::OutputRef;
 use crate::serve::ctx::{
     AddressFilter, BlockPoint, Ctx, Cursor, NotReady, ResolvedDatum, ResolvedScript, Stale,
     StaleReason, Tx, Utxo,
@@ -246,14 +246,14 @@ fn native_script(ns: &RawNativeScript) -> c::NativeScript {
 /// (plan-rpc.md).
 fn script(s: ResolvedScript) -> Result<c::Script> {
     let variant = match s.lang {
-        crate::ingest::decode::ScriptLang::Native => {
+        crate::index::types::ScriptLang::Native => {
             let ns: RawNativeScript = amaru_kernel::cbor::decode(&s.cbor)?;
             c::script::Script::Native(native_script(&ns))
         }
-        crate::ingest::decode::ScriptLang::PlutusV1 => c::script::Script::PlutusV1(s.cbor),
-        crate::ingest::decode::ScriptLang::PlutusV2 => c::script::Script::PlutusV2(s.cbor),
-        crate::ingest::decode::ScriptLang::PlutusV3 => c::script::Script::PlutusV3(s.cbor),
-        crate::ingest::decode::ScriptLang::PlutusV4 => c::script::Script::PlutusV4(s.cbor),
+        crate::index::types::ScriptLang::PlutusV1 => c::script::Script::PlutusV1(s.cbor),
+        crate::index::types::ScriptLang::PlutusV2 => c::script::Script::PlutusV2(s.cbor),
+        crate::index::types::ScriptLang::PlutusV3 => c::script::Script::PlutusV3(s.cbor),
+        crate::index::types::ScriptLang::PlutusV4 => c::script::Script::PlutusV4(s.cbor),
     };
     Ok(c::Script {
         script: Some(variant),
@@ -533,7 +533,7 @@ impl QueryService for Ctx {
         request: Request<q::ReadTxRequest>,
     ) -> Result<Response<q::ReadTxResponse>, Status> {
         let req = request.into_inner();
-        let hash: crate::ingest::decode::TxHash = req
+        let hash: crate::index::types::TxHash = req
             .hash
             .try_into()
             .map_err(|_| Status::invalid_argument("hash must be 32 bytes"))?;
@@ -577,9 +577,9 @@ impl QueryService for Ctx {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::store::{self, BlockMeta};
+    use crate::index::types::{DatumKind, DecodedBlock, TxRow, Utxo};
     use crate::ingest::catchup::Engine;
-    use crate::ingest::decode::{DatumKind, DecodedBlock, TxRow, Utxo};
-    use crate::ingest::store::{self, BlockMeta};
     use q::query_service_client::QueryServiceClient;
     use rusqlite::Connection;
     use std::net::SocketAddr;
@@ -666,7 +666,7 @@ mod tests {
         )
         .unwrap();
         Engine::new(store::tip(&conn).unwrap())
-            .switch_to_running(&mut conn)
+            .switch_to_volatile(&mut conn)
             .unwrap();
         db
     }
@@ -689,7 +689,7 @@ mod tests {
         // `NotReady` from the DB-level `Mode` check inside `query::`,
         // unaffected by this.
         let health = Arc::new(crate::health::Health::default());
-        health.record_apply(store::Mode::Running, 1, 1, [0; 32], 1, 0, 0);
+        health.record_apply(crate::index::types::Phase::Volatile, 1, 1, [0; 32], 1, 0, 0);
         let ctx = Ctx {
             db_path,
             max_page_size: 1000,
@@ -991,7 +991,7 @@ mod tests {
                 datum_hash: Some(datum_hash),
                 script_hash: None,
             }],
-            datums: vec![crate::ingest::decode::DatumRow {
+            datums: vec![crate::index::types::DatumRow {
                 hash: datum_hash,
                 cbor: datum_cbor.clone(),
             }],
@@ -1010,7 +1010,7 @@ mod tests {
         )
         .unwrap();
         Engine::new(store::tip(&conn).unwrap())
-            .switch_to_running(&mut conn)
+            .switch_to_volatile(&mut conn)
             .unwrap();
         drop(conn);
 

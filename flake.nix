@@ -74,11 +74,12 @@
             inherit commonArgs cargoArtifacts craneLib;
             chainsync-probe = mkPkg { pname = "chainsync-probe"; cargoExtraArgs = "--locked -p floe-server --example chainsync_probe"; };
             seed-probe = mkPkg { pname = "seed-probe"; cargoExtraArgs = "--locked -p floe-server --example seed_probe"; };
+            chain-store-probe = mkPkg { pname = "chain-store-probe"; cargoExtraArgs = "--locked -p floe-server --example chain_store_probe"; };
             floe = mkPkg { pname = "floe"; cargoExtraArgs = "--locked -p floe-server --bin floe"; };
             floe-client = mkPkg { pname = "floe-client"; cargoExtraArgs = "--locked -p floe-client --bin floe-client"; };
             floe-smoke = mkPkg { pname = "floe-smoke"; cargoExtraArgs = "--locked -p floe-client --bin floe-smoke"; };
             checks = {
-              inherit chainsync-probe seed-probe floe floe-client floe-smoke;
+              inherit chainsync-probe seed-probe chain-store-probe floe floe-client floe-smoke;
               clippy = craneLib.cargoClippy (commonArgs // {
                 inherit cargoArtifacts;
                 cargoClippyExtraArgs = "--all-targets -- --deny warnings";
@@ -136,7 +137,7 @@
       {
         packages = {
           default = native.floe;
-          inherit (native) chainsync-probe seed-probe floe floe-client floe-smoke;
+          inherit (native) chainsync-probe seed-probe chain-store-probe floe floe-client floe-smoke;
           inherit floe-client-wasm floe-web-dashboard floe-web-demo;
         };
 

@@ -8,7 +8,8 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
 use floe::health::Health;
-use floe::ingest::{seed, store, sync};
+use floe::index::store;
+use floe::ingest::{seed, sync};
 #[cfg(any(feature = "grpc", feature = "http-json", feature = "http-cbor"))]
 use floe::metrics::Scheme;
 #[cfg(feature = "grpc")]
@@ -36,7 +37,7 @@ struct Cli {
 enum Command {
     /// Seed (if given) and sync continuously against a peer.
     Run(RunArgs),
-    /// Print the current checkpoint and mode, then exit.
+    /// Print the current checkpoint and phase, then exit.
     Tip(TipArgs),
 }
 
@@ -107,7 +108,7 @@ struct RunArgs {
     /// Margin added to k before switching out of catch-up.
     #[arg(long, default_value_t = 500)]
     margin: u64,
-    /// How often (in applied blocks) running mode prunes utxo rows spent
+    /// How often (in applied blocks) the volatile phase prunes utxo rows spent
     /// more than k blocks ago and old block checkpoint rows.
     #[arg(long, default_value_t = 100)]
     prune_interval: u64,
@@ -136,10 +137,10 @@ fn main() -> Result<()> {
 #[instrument(skip(args), fields(db = %args.db))]
 fn tip(args: TipArgs) -> Result<()> {
     let conn = Connection::open(&args.db)?;
-    let mode = store::get_mode(&conn)?;
+    let phase = store::get_phase(&conn)?;
     match store::tip(&conn)? {
-        Some((slot, hash)) => println!("slot={slot} hash={} mode={mode:?}", hex::encode(hash)),
-        None => println!("no checkpoint yet mode={mode:?}"),
+        Some((slot, hash)) => println!("slot={slot} hash={} phase={phase:?}", hex::encode(hash)),
+        None => println!("no checkpoint yet phase={phase:?}"),
     }
     Ok(())
 }
@@ -169,15 +170,15 @@ fn run(args: RunArgs) -> Result<()> {
     health.set_magic(args.magic);
     // Known immediately, independent of `conn`/seeding -- set before
     // any listener spawns below so a client can never race a request
-    // in ahead of this (see `force_fresh_no_peer`'s own doc).
+    // in ahead of this (see `force_at_tip_no_peer`'s own doc).
     if args.peer.is_none() {
-        health.force_fresh_no_peer();
+        health.force_at_tip_no_peer();
     }
-    let cfg = sync::ModeConfig {
+    let cfg = sync::SyncConfig {
         k: args.k,
         margin: args.margin,
         prune_interval: args.prune_interval,
-        ..sync::ModeConfig::default()
+        ..sync::SyncConfig::default()
     };
 
     let requests = Arc::new(floe::metrics::Metrics::default());
@@ -283,16 +284,17 @@ fn run(args: RunArgs) -> Result<()> {
             })
             .await??;
         }
-        health.set_stage(store::get_mode(&conn)?.into());
+        health.set_phase(store::get_phase(&conn)?);
 
         let Some(peer) = args.peer else {
-            info!(mode = ?store::get_mode(&conn)?, "no --peer: serving without a sync loop");
+            info!(phase = ?store::get_phase(&conn)?, "no --peer: serving without a sync loop");
             std::future::pending::<()>().await;
             unreachable!("pending future never resolves");
         };
 
-        info!(mode = ?store::get_mode(&conn)?, "connecting");
-        let (stats, _conn) = sync::run(peer, args.magic, conn, None, cfg, Some(health)).await?;
+        info!(phase = ?store::get_phase(&conn)?, "connecting");
+        let (stats, _conn) =
+            sync::run(peer, args.magic, &args.db, conn, None, cfg, Some(health)).await?;
         info!(
             applied = stats.applied,
             rolled_back = stats.rolled_back,

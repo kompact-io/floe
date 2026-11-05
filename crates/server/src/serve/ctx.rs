@@ -26,7 +26,7 @@ use anyhow::Result;
 use rusqlite::Connection;
 
 use crate::health::Health;
-use crate::ingest::decode::{OutputRef, TxHash};
+use crate::index::types::{OutputRef, TxHash};
 use crate::metrics::Metrics;
 use crate::serve::submit::{self, SubmitOutcome};
 
@@ -159,7 +159,7 @@ impl Ctx {
     {
         let db_path = self.db_path.clone();
         tokio::task::spawn_blocking(move || {
-            let mut conn = query::open_reader(&db_path)?;
+            let mut conn = crate::index::open_reader(&db_path)?;
             f(&mut conn)
         })
         .await
@@ -173,7 +173,7 @@ impl Ctx {
     }
 
     /// Every lookup except `read_utxos` (by-ref) gates on this --
-    /// `Health::is_ready` (not just `Mode::Running`, see its own doc).
+    /// `Health::is_ready` (not just `Phase::Volatile`, see its own doc).
     fn require_ready(&self) -> Result<()> {
         if !self.health.is_ready() {
             return Err(query::NotReady.into());
@@ -295,12 +295,7 @@ impl Ctx {
     }
 
     pub async fn tip(&self) -> Result<Option<(u64, [u8; 32])>> {
-        self.blocking(|conn| crate::ingest::store::tip(conn)).await
-    }
-
-    pub async fn mode(&self) -> Result<crate::ingest::store::Mode> {
-        self.blocking(|conn| crate::ingest::store::get_mode(conn))
-            .await
+        self.blocking(|conn| crate::index::store::tip(conn)).await
     }
 }
 

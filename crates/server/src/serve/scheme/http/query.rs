@@ -42,7 +42,7 @@ use floe_dto_http::health::Scheme;
 use floe_dto_http::query as q;
 use floe_dto_http::submit as s;
 
-use crate::ingest::decode::OutputRef;
+use crate::index::types::OutputRef;
 use crate::serve::ctx::{
     AddressFilter, BlockPoint, Ctx, Cursor, NotReady, ResolvedDatum, Stale, StaleReason, Tx, Utxo,
 };

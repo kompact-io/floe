@@ -190,7 +190,7 @@ fn main() -> anyhow::Result<()> {
         block_body_size,
         block_body_hash,
         operational_cert: OperationalCert {
-            operational_cert_hot_verification_key: VerificationKey::zeroes(),
+            operational_cert_kes_verification_key: FixedBytes::<32>::zeroes(),
             operational_cert_sequence_number: 0,
             operational_cert_kes_period: KesPeriod::from(0),
             operational_cert_sigma: Ed25519Signature::zeroes(),

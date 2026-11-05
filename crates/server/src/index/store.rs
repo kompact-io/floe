@@ -10,7 +10,7 @@ use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use tracing::{info, instrument};
 
-use crate::ingest::decode::{DatumRow, DecodedBlock, OutputRef, ScriptRow, TxHash, Utxo};
+use crate::index::types::{DatumRow, DecodedBlock, OutputRef, Phase, ScriptRow, TxHash, Utxo};
 
 const BASE_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v);
@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS block(
 -- Backs `query::check_point`'s by-hash lookup (`SearchUtxos`'s
 -- `since`). Created upfront, not deferred to the catch-up->running
 -- switch like `SECONDARY_INDEXES_SQL`'s `utxo` indexes -- `block`'s
--- insert rate (one row per block in running mode, one per catch-up
+-- insert rate (one row per block in the volatile phase, one per catch-up
 -- chunk checkpoint otherwise) is nowhere near `utxo`'s, so there's no
 -- bulk-insert performance case to defer this for.
 CREATE INDEX IF NOT EXISTS block_hash ON block(hash);
@@ -32,7 +32,7 @@ CREATE INDEX IF NOT EXISTS block_hash ON block(hash);
 -- add further columns here only when a concrete need shows up, not
 -- preemptively.
 --
--- `block_slot` is deliberately NOT a FK to `block(slot)`: catch-up mode
+-- `block_slot` is deliberately NOT a FK to `block(slot)`: the immutable phase
 -- checkpoints one `block` row per whole chunk, not one per block (see
 -- `catchup::Engine::flush`), so most `tx` rows' own slot has no matching
 -- `block` row while buffered -- a real FK here would reject every
@@ -161,42 +161,29 @@ pub fn init(conn: &Connection) -> Result<()> {
     // doing unprompted on every startup.
     conn.execute_batch("DROP INDEX IF EXISTS utxo_addr; DROP INDEX IF EXISTS utxo_dhash;")?;
     conn.execute(
-        "INSERT OR IGNORE INTO meta(k, v) VALUES ('mode', ?1)",
-        params![Mode::Catchup.as_str()],
+        "INSERT OR IGNORE INTO meta(k, v) VALUES ('phase', ?1)",
+        params![Phase::Immutable.as_str()],
     )?;
     Ok(())
 }
 
-/// Catch-up vs running, persisted in `meta.mode`. One-way switch: only
-/// `switch_to_running` ever moves `Catchup` -> `Running`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    Catchup,
-    Running,
-}
-
-impl Mode {
-    fn as_str(self) -> &'static str {
-        match self {
-            Mode::Catchup => "catchup",
-            Mode::Running => "running",
-        }
-    }
-}
-
-pub fn get_mode(conn: &Connection) -> Result<Mode> {
-    let v: String = conn.query_row("SELECT v FROM meta WHERE k = 'mode'", [], |r| r.get(0))?;
+/// Which chain region the index is working in, persisted in
+/// `meta.phase`. One-way switch: only `switch_to_volatile` ever moves
+/// `Immutable` -> `Volatile`. `Phase::Seeding` is never persisted -- it
+/// describes a process that hasn't written anything yet.
+pub fn get_phase(conn: &Connection) -> Result<Phase> {
+    let v: String = conn.query_row("SELECT v FROM meta WHERE k = 'phase'", [], |r| r.get(0))?;
     match v.as_str() {
-        "catchup" => Ok(Mode::Catchup),
-        "running" => Ok(Mode::Running),
-        other => bail!("unknown meta.mode value {other:?}"),
+        "immutable" => Ok(Phase::Immutable),
+        "volatile" => Ok(Phase::Volatile),
+        other => bail!("unknown meta.phase value {other:?}"),
     }
 }
 
-pub(crate) fn set_mode(conn: &Connection, mode: Mode) -> Result<()> {
+pub(crate) fn set_phase(conn: &Connection, phase: Phase) -> Result<()> {
     conn.execute(
-        "UPDATE meta SET v = ?1 WHERE k = 'mode'",
-        params![mode.as_str()],
+        "UPDATE meta SET v = ?1 WHERE k = 'phase'",
+        params![phase.as_str()],
     )?;
     Ok(())
 }
@@ -469,7 +456,7 @@ pub fn apply(
 }
 
 /// Rolls back everything after slot `p`, in a single transaction. Only
-/// called in `Mode::Running` (see `sync.rs`), where `apply` always
+/// called in `Phase::Volatile` (see `sync.rs`), where `apply` always
 /// writes one `block`/`tx` row pair per block -- the 1:1 invariant
 /// `tx.block_slot` deliberately isn't allowed to assume globally (catch-
 /// up's chunked checkpointing breaks it, see `BASE_SCHEMA_SQL`), but
@@ -619,7 +606,7 @@ pub(crate) fn wipe_for_reseed(conn: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ingest::decode::{DatumKind, OutputRef, TxRow, Utxo};
+    use crate::index::types::{DatumKind, OutputRef, TxRow, Utxo};
     use proptest::prelude::*;
     use std::collections::VecDeque;
 

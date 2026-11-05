@@ -22,15 +22,17 @@ use schemars::JsonSchema;
 #[cfg(feature = "json")]
 use serde::{Deserialize, Serialize};
 
-/// Where the writer process (`run` mode) is in its lifecycle --
-/// independent of `floe-server::store::Mode` (catchup/running only,
-/// persisted, a one-way switch). Seeding happens before `Mode` means
-/// anything and isn't persisted; a fresh process starts here, so it
-/// reports that distinctly instead of looking indistinguishable from
-/// "down" (unreachable). No `Unspecified` case (unlike
-/// `health.Stage`'s zero value) -- every reachable process is always in
-/// one of these three, so there's nothing for an unspecified value to
-/// mean.
+/// Which region of the chain the index is working in -- the distinction
+/// that decides whether a rollback can reach what was just applied, and
+/// floe's single name for it (persisted by `floe-server`'s
+/// `index::store`, reported here).
+///
+/// `Immutable` is deeper than k + margin: that chain is settled, so no
+/// rollback reaches it. `Volatile` is within k + margin, where reorgs do.
+/// `Seeding` precedes both and isn't persisted; a fresh process starts
+/// there, and reports it distinctly rather than looking indistinguishable
+/// from "down". No `Unspecified` case (unlike `health.Phase`'s zero
+/// value) -- every reachable process is in one of these three.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "json", derive(Serialize, Deserialize))]
@@ -38,30 +40,35 @@ use serde::{Deserialize, Serialize};
 #[cfg_attr(feature = "cbor", derive(Encode, Decode))]
 #[cfg_attr(feature = "json", serde(rename_all = "snake_case"))]
 #[cfg_attr(feature = "cbor", cbor(index_only))]
-pub enum Stage {
+pub enum Phase {
     #[default]
     #[cfg_attr(feature = "cbor", n(0))]
     Seeding = 0,
     #[cfg_attr(feature = "cbor", n(1))]
-    Catchup = 1,
+    Immutable = 1,
     #[cfg_attr(feature = "cbor", n(2))]
-    Running = 2,
+    Volatile = 2,
 }
 
-impl Stage {
+impl Phase {
     pub fn is_ready(self) -> bool {
-        self == Stage::Running
+        self == Phase::Volatile
+    }
+
+    /// The persisted spelling. `Seeding` has none -- it precedes anything
+    /// being written -- so it round-trips as `Immutable`'s absence.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Phase::Seeding => "seeding",
+            Phase::Immutable => "immutable",
+            Phase::Volatile => "volatile",
+        }
     }
 }
 
-impl fmt::Display for Stage {
+impl fmt::Display for Phase {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
-            Stage::Seeding => "seeding",
-            Stage::Catchup => "catchup",
-            Stage::Running => "running",
-        };
-        f.write_str(s)
+        f.write_str(self.as_str())
     }
 }
 
@@ -69,7 +76,7 @@ impl fmt::Display for Stage {
 /// `/submit` RPC's POST (see `query.rs`'s own `*_PATH` constants).
 pub const HEALTH_PATH: &str = "/health";
 
-/// Mirrors `health.RunHealth`: `run` mode's `/health` body -- `stage`
+/// Mirrors `health.RunHealth`: `run` mode's `/health` body -- `phase`
 /// plus chain-freshness. Staleness (how far behind the peer this node
 /// is) is a readiness concern, so it lives here, not in
 /// `MetricsResponse`.
@@ -79,7 +86,7 @@ pub const HEALTH_PATH: &str = "/health";
 #[cfg_attr(feature = "cbor", derive(Encode, Decode))]
 pub struct RunHealth {
     #[cfg_attr(feature = "cbor", n(0))]
-    pub stage: Stage,
+    pub phase: Phase,
     #[cfg_attr(feature = "cbor", n(1))]
     pub tip_slot: u64,
     #[cfg_attr(feature = "cbor", n(2))]
@@ -103,9 +110,9 @@ impl fmt::Display for RunHealth {
         let depth = self.peer_tip_block_no.saturating_sub(self.block_no);
         write!(
             f,
-            "# HELP floe_stage 0 = seeding, 1 = catchup, 2 = running\n\
-             # TYPE floe_stage gauge\n\
-             floe_stage {}\n\
+            "# HELP floe_phase 0 = seeding, 1 = immutable, 2 = volatile\n\
+             # TYPE floe_phase gauge\n\
+             floe_phase {}\n\
              # HELP floe_tip_slot Slot of the last applied/checkpointed block\n\
              # TYPE floe_tip_slot gauge\n\
              floe_tip_slot {}\n\
@@ -121,7 +128,7 @@ impl fmt::Display for RunHealth {
              # HELP floe_last_block Last applied block's header, as labels (value is always 1; compare slot/block_no/hash against an explorer)\n\
              # TYPE floe_last_block gauge\n\
              floe_last_block{{slot=\"{}\",block_no=\"{}\",hash=\"{}\"}} 1\n",
-            self.stage as u8,
+            self.phase as u8,
             self.tip_slot,
             self.block_no,
             self.peer_tip_block_no,

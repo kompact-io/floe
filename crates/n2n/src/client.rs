@@ -1,13 +1,19 @@
 //! Facade over `connection` + `pipeline`: a single-peer client. Caller
-//! drives its own fetch policy (batch size, depth) -- see `pipeline`'s
-//! docs. Integration point for `floe`'s `ingest/sync.rs`.
+//! drives its own fetch policy (batch size, depth) and its own retry
+//! policy -- see `pipeline`'s docs, and `floe-server`'s `ingest::sync`.
+//!
+//! Nothing here decides *when* to reconnect or *where* to resume from.
+//! Resumption is the chain store's job: amaru's chain-sync initiator
+//! samples its own `FindIntersect` candidates from the
+//! `ResourceHeaderStore` handed to [`Client::connect`], so the caller
+//! resumes by passing a store that knows its chain position.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use amaru_kernel::cardano::network_block::NetworkBlock;
-use amaru_kernel::{Header, NetworkMagic, Peer, Point};
+use amaru_kernel::{NetworkMagic, Peer, Point};
 use amaru_network::connection::TokioConnections;
 use amaru_ouroboros::{ConnectionProvider, ConnectionsResource};
 use amaru_protocols::blockfetch::Blocks;
@@ -20,16 +26,10 @@ use futures_util::StreamExt;
 use crate::Result;
 use crate::error::Error;
 use crate::pipeline::HeaderEvent;
-use crate::resume::ResumeFrom;
-use crate::{connection, pipeline, resume};
-
-/// How long one connect-and-intersect attempt may take before giving up on
-/// it (not the whole retry budget -- see [`Client::connect_with_retry`]).
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+use crate::{connection, pipeline};
 
 pub struct Client {
     headers: Receiver<HeaderEvent>,
-    pending_first: Option<HeaderEvent>,
     /// Sends `ConnectionMessage::FetchBlocks` straight to `connection`'s
     /// mailbox, not `pipeline`'s -- see `connection`'s module docs for why.
     fetch: Sender<ConnectionMessage>,
@@ -40,18 +40,25 @@ pub struct Client {
 }
 
 impl Client {
-    /// Dial `peer`, resuming chain-sync from `resume_header`'s own point
-    /// (see `resume::seed_chain_store`). One attempt, no retry -- see
-    /// [`Self::connect_with_retry`] for the retry behavior floe's real sync
-    /// loop wants.
-    pub async fn connect(peer: Peer, magic: NetworkMagic, resume: ResumeFrom<'_>) -> Result<Self> {
-        let chain_store = resume::seed_chain_store(resume)?;
+    /// Dial `addr` and open chain-sync, resuming wherever `chain`'s own
+    /// best chain tip puts us: amaru's initiator calls
+    /// `sample_ancestor_points` on that store to build its
+    /// `FindIntersect` candidates. One attempt, no retry -- if the peer
+    /// answers `IntersectNotFound`, that arrives as a
+    /// [`HeaderEvent::IntersectNotFound`] for the caller to act on.
+    pub async fn connect(
+        addr: SocketAddr,
+        magic: NetworkMagic,
+        chain: ResourceHeaderStore,
+        connect_timeout: Duration,
+    ) -> Result<Self> {
+        let peer = Peer::try_from(addr)?;
         let connections = Arc::new(TokioConnections::new(64 * 1024));
-        let conn_id = connections.connect(peer, CONNECT_TIMEOUT).await?;
+        let conn_id = connections.connect(peer, connect_timeout).await?;
 
         let mut network = TokioBuilder::default();
         network.resources().put::<ConnectionsResource>(connections);
-        network.resources().put::<ResourceHeaderStore>(chain_store);
+        network.resources().put::<ResourceHeaderStore>(chain);
 
         let (headers_ref, headers_rx) = network.output::<HeaderEvent>("headers", 64);
         let (blocks_ref, blocks_rx) = network.output::<Blocks>("blocks", 64);
@@ -83,7 +90,6 @@ impl Client {
 
         Ok(Self {
             headers: headers_rx,
-            pending_first: None,
             fetch,
             blocks_out: blocks_ref,
             blocks: blocks_rx,
@@ -92,59 +98,10 @@ impl Client {
         })
     }
 
-    /// Like [`Self::connect`], but retries on [`HeaderEvent::IntersectNotFound`]
-    /// by reconnecting from scratch -- no "resend `FindIntersect`" primitive
-    /// here (unlike `pallas_network`'s `Client`).
-    pub async fn connect_with_retry(
-        addr: SocketAddr,
-        magic: NetworkMagic,
-        resume_header: Option<&Header>,
-        retry_delay: Duration,
-        max_retries: u32,
-    ) -> Result<Self> {
-        let peer = Peer::try_from(addr)?;
-        let resume = || match resume_header {
-            Some(h) => ResumeFrom::Header(h),
-            None => ResumeFrom::Origin,
-        };
-        let mut last_tip_block_no = 0;
-        for attempt in 1..=max_retries {
-            let mut client = Self::connect(peer, magic, resume()).await?;
-            match client.next_header().await? {
-                HeaderEvent::IntersectNotFound { tip_block_no } => {
-                    last_tip_block_no = tip_block_no;
-                    tracing::warn!(
-                        attempt,
-                        tip_block_no,
-                        "intersect not found -- peer hasn't caught up to our resume point yet; reconnecting"
-                    );
-                    tokio::time::sleep(retry_delay).await;
-                    continue;
-                }
-                other => return Ok(client.with_first_header(other)),
-            }
-        }
-        Err(Error::NeverCaughtUp {
-            attempts: max_retries,
-            peer_tip_block_no: last_tip_block_no,
-        })
-    }
-
-    /// Re-queues `event` so the next [`Self::next_header`] call returns it --
-    /// used by [`Self::connect_with_retry`] to not drop the first real event
-    /// it had to peek at to check for `IntersectNotFound`.
-    fn with_first_header(mut self, event: HeaderEvent) -> Self {
-        self.pending_first = Some(event);
-        self
-    }
-
     /// Next chain-sync event. Pipelining (keeping multiple `RequestNext`s
     /// outstanding) happens transparently underneath; this just drains the
     /// buffered results in order.
     pub async fn next_header(&mut self) -> Result<HeaderEvent> {
-        if let Some(event) = self.pending_first.take() {
-            return Ok(event);
-        }
         self.headers.next().await.ok_or(Error::ConnectionClosed)
     }
 

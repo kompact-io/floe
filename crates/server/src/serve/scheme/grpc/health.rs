@@ -6,17 +6,17 @@
 //! the logic lives in the core, not here.
 
 use floe_dto_grpc::floe::v1::health as h;
-use floe_dto_http::health::{HealthResponse, MetricsResponse, RequestCount, Scheme, Stage};
+use floe_dto_http::health::{HealthResponse, MetricsResponse, Phase, RequestCount, Scheme};
 pub use h::health_service_server::HealthServiceServer;
 use tonic::{Request, Response, Status};
 
 use crate::serve::ctx::Ctx;
 
-fn stage_proto(s: Stage) -> i32 {
+fn phase_proto(s: Phase) -> i32 {
     match s {
-        Stage::Seeding => h::Stage::Seeding as i32,
-        Stage::Catchup => h::Stage::Catchup as i32,
-        Stage::Running => h::Stage::Running as i32,
+        Phase::Seeding => h::Phase::Seeding as i32,
+        Phase::Immutable => h::Phase::Immutable as i32,
+        Phase::Volatile => h::Phase::Volatile as i32,
     }
 }
 
@@ -29,16 +29,18 @@ fn scheme_proto(s: Scheme) -> i32 {
 }
 
 fn health_response_proto(dto: HealthResponse) -> h::HealthResponse {
-    let mode = match dto {
-        HealthResponse::Run(r) => h::health_response::Mode::Run(h::RunHealth {
-            stage: stage_proto(r.stage),
+    let subcommand = match dto {
+        HealthResponse::Run(r) => h::health_response::Subcommand::Run(h::RunHealth {
+            phase: phase_proto(r.phase),
             tip_slot: r.tip_slot,
             block_no: r.block_no,
             tip_hash: r.tip_hash.to_vec(),
             peer_tip_block_no: r.peer_tip_block_no,
         }),
     };
-    h::HealthResponse { mode: Some(mode) }
+    h::HealthResponse {
+        subcommand: Some(subcommand),
+    }
 }
 
 fn metrics_response_proto(dto: MetricsResponse) -> h::MetricsResponse {

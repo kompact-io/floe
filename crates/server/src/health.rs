@@ -1,49 +1,42 @@
 //! health: core, scheme-independent readiness state -- the writer
-//! process's seed/catchup/running lifecycle plus chain-freshness,
-//! in-memory. Zero knowledge of HTTP, gRPC, or wire format --
-//! `scheme::grpc::health`/`scheme::http::metrics` only snapshot and
-//! render this.
+//! process's lifecycle plus chain-freshness, in-memory. Zero knowledge of
+//! HTTP, gRPC, or wire format -- `scheme::grpc::health`/
+//! `scheme::http::metrics` only snapshot and render this.
 //!
-//! `Stage` mirrors `store::Mode` (plus `Seeding`, which precedes `Mode`
-//! meaning anything) -- it's the storage engine's own lifecycle, not a
-//! query-readiness signal: `Mode::Running` switches at `depth <=
-//! k+margin`, a reorg-safety threshold reached long before the live
-//! tip. `is_ready` is the separate, stricter signal query handlers
-//! actually gate on (`Ctx::require_ready`): `Stage::Running` *and*
-//! within `fresh`'s hysteresis of tip. Callers that get `NotReady` can
-//! still read `block_no`/`peer_tip_block_no` off `/health` to see how
-//! far behind that is.
+//! Two independent axes, deliberately not collapsed into one:
+//!
+//! - [`Phase`] (`crate::index::types`, persisted by `index::store`) is
+//!   durable and one-way: which region of the chain the index is working
+//!   in, and so whether a rollback can reach what was just applied.
+//!   `Volatile` begins at `depth <= k + margin`, a reorg-safety threshold
+//!   reached long before the live tip.
+//! - `at_tip` is live and oscillates, with hysteresis: are we actually
+//!   close enough to the peer's tip to answer queries?
+//!
+//! `is_ready` is the conjunction, and the stricter signal query handlers
+//! gate on (`Ctx::require_ready`). Callers that get `NotReady` can still
+//! read `block_no`/`peer_tip_block_no` off `/health` to see how far
+//! behind that is.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use floe_dto_http::health::RunHealth;
-pub use floe_dto_http::health::Stage;
 
-use crate::ingest::decode::TxHash;
-use crate::ingest::store::Mode;
+use crate::index::types::{Phase, TxHash};
 
-impl From<Mode> for Stage {
-    fn from(mode: Mode) -> Self {
-        match mode {
-            Mode::Catchup => Stage::Catchup,
-            Mode::Running => Stage::Running,
-        }
-    }
-}
-
-/// Hysteresis for `fresh`: enter at `FRESH_ENTER_DEPTH`, only fall
-/// back out past `FRESH_EXIT_DEPTH`. Depth-based, not time-based --
+/// Hysteresis for `at_tip`: enter at `AT_TIP_ENTER_DEPTH`, only fall
+/// back out past `AT_TIP_EXIT_DEPTH`. Depth-based, not time-based --
 /// Cardano can go several minutes between blocks with nothing wrong,
 /// and that alone must never look like falling behind.
-const FRESH_ENTER_DEPTH: u64 = 2;
-const FRESH_EXIT_DEPTH: u64 = 10;
+const AT_TIP_ENTER_DEPTH: u64 = 2;
+const AT_TIP_EXIT_DEPTH: u64 = 10;
 
 #[derive(Debug, Default)]
 pub struct Health {
     magic: AtomicU64,
-    stage: AtomicU8,
-    fresh: AtomicBool,
+    phase: AtomicU8,
+    at_tip: AtomicBool,
     tip_slot: AtomicU64,
     block_no: AtomicU64,
     peer_tip_block_no: AtomicU64,
@@ -57,8 +50,8 @@ pub struct Health {
 }
 
 impl Health {
-    pub fn set_stage(&self, stage: Stage) {
-        self.stage.store(stage as u8, Ordering::Relaxed);
+    pub fn set_phase(&self, phase: Phase) {
+        self.phase.store(phase as u8, Ordering::Relaxed);
     }
 
     pub fn set_magic(&self, magic: u64) {
@@ -68,12 +61,12 @@ impl Health {
     /// Only for `main.rs`'s `--no-peer` path, called before any
     /// listener spawns (not racing an incoming request against this):
     /// with no sync loop, no block ever reaches `record_apply` to set
-    /// `fresh` the normal way, so `is_ready()` would stay permanently
-    /// false even once `Mode::Running`. There's no live peer tip to
-    /// fall behind in the first place, so "fresh" is vacuously true
+    /// `at_tip` the normal way, so `is_ready()` would stay permanently
+    /// false even once `Phase::Volatile`. There's no live peer tip to
+    /// fall behind in the first place, so "at tip" is vacuously true
     /// here, not a readiness bypass.
-    pub fn force_fresh_no_peer(&self) {
-        self.fresh.store(true, Ordering::Relaxed);
+    pub fn force_at_tip_no_peer(&self) {
+        self.at_tip.store(true, Ordering::Relaxed);
     }
 
     // One applied block's full update, all positional: adding
@@ -82,7 +75,7 @@ impl Health {
     #[allow(clippy::too_many_arguments)]
     pub fn record_apply(
         &self,
-        mode: Mode,
+        phase: Phase,
         slot: u64,
         block_no: u64,
         hash: TxHash,
@@ -90,15 +83,15 @@ impl Health {
         utxos_created: u64,
         utxos_spent: u64,
     ) {
-        self.set_stage(mode.into());
-        let threshold = if self.fresh.load(Ordering::Relaxed) {
-            FRESH_EXIT_DEPTH
+        self.set_phase(phase);
+        let threshold = if self.at_tip.load(Ordering::Relaxed) {
+            AT_TIP_EXIT_DEPTH
         } else {
-            FRESH_ENTER_DEPTH
+            AT_TIP_ENTER_DEPTH
         };
         let depth = peer_tip_block_no.saturating_sub(block_no);
-        self.fresh.store(
-            mode == Mode::Running && depth <= threshold,
+        self.at_tip.store(
+            phase == Phase::Volatile && depth <= threshold,
             Ordering::Relaxed,
         );
         self.tip_slot.store(slot, Ordering::Relaxed);
@@ -116,18 +109,18 @@ impl Health {
         self.rolled_back.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn stage(&self) -> Stage {
-        match self.stage.load(Ordering::Relaxed) {
-            0 => Stage::Seeding,
-            1 => Stage::Catchup,
-            _ => Stage::Running,
+    pub fn phase(&self) -> Phase {
+        match self.phase.load(Ordering::Relaxed) {
+            0 => Phase::Seeding,
+            1 => Phase::Immutable,
+            _ => Phase::Volatile,
         }
     }
 
-    /// `Stage::Running` and within `fresh`'s hysteresis of the peer tip
-    /// -- what query handlers gate on, stricter than `stage().is_ready()`.
+    /// `Phase::Volatile` and within `at_tip`'s hysteresis of the peer tip
+    /// -- what query handlers gate on, stricter than `phase().is_ready()`.
     pub fn is_ready(&self) -> bool {
-        self.stage().is_ready() && self.fresh.load(Ordering::Relaxed)
+        self.phase().is_ready() && self.at_tip.load(Ordering::Relaxed)
     }
 
     pub fn applied_total(&self) -> u64 {
@@ -149,7 +142,7 @@ impl Health {
     /// `/health`/`GetHealth` payload.
     pub fn snapshot(&self) -> RunHealth {
         RunHealth {
-            stage: self.stage(),
+            phase: self.phase(),
             tip_slot: self.tip_slot.load(Ordering::Relaxed),
             block_no: self.block_no.load(Ordering::Relaxed),
             tip_hash: *self.tip_hash.lock().unwrap(),

@@ -18,7 +18,5 @@ pub mod client;
 pub mod connection;
 pub mod error;
 pub mod pipeline;
-pub mod resume;
-pub mod single_fetch;
 
 pub use error::{Error, Result};

@@ -25,6 +25,7 @@ http-cbor = []
 
 [dependencies]
 amaru-kernel = { workspace = true }
+amaru-ouroboros-traits = { workspace = true }
 anyhow = { workspace = true }
 axum = { workspace = true }
 axum-extra = { workspace = true , optional = true } # FIXME : Required?
@@ -58,3 +59,4 @@ zstd = { workspace = true }
 # manual/exploratory probes against a real peer.
 pallas-network = { workspace = true }
 proptest = { workspace = true }
+amaru-kernel = { workspace = true, features = ["test-utils"] }

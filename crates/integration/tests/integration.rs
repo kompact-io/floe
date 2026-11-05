@@ -64,9 +64,9 @@ use amaru_kernel::Hash;
 use amaru_kernel::address::Address;
 use amaru_kernel::cardano::multiasset::{Assets, Multiasset};
 use amaru_kernel::cardano::positive_coin::PositiveCoin;
+use floe::index::store::{self, BlockMeta};
+use floe::index::types::{DatumKind, DatumRow, DecodedBlock, OutputRef, ScriptRow, TxRow, Utxo};
 use floe::ingest::catchup::Engine;
-use floe::ingest::decode::{DatumKind, DatumRow, DecodedBlock, OutputRef, ScriptRow, TxRow, Utxo};
-use floe::ingest::store::{self, BlockMeta};
 use floe_client::Backend;
 use floe_dto_http::cardano::ScriptLang;
 use floe_dto_http::query::{
@@ -224,7 +224,7 @@ fn seed(path: &Path) {
     )
     .unwrap();
     Engine::new(store::tip(&conn).unwrap())
-        .switch_to_running(&mut conn)
+        .switch_to_volatile(&mut conn)
         .unwrap();
 }
 

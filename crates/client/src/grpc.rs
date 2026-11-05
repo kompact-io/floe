@@ -54,11 +54,11 @@ impl Client {
 
 // --- proto -> DTO conversion, health/metrics --------------------------
 
-fn stage_dto(s: i32) -> hh::Stage {
-    match h::Stage::try_from(s).unwrap_or(h::Stage::Unspecified) {
-        h::Stage::Unspecified | h::Stage::Seeding => hh::Stage::Seeding,
-        h::Stage::Catchup => hh::Stage::Catchup,
-        h::Stage::Running => hh::Stage::Running,
+fn phase_dto(s: i32) -> hh::Phase {
+    match h::Phase::try_from(s).unwrap_or(h::Phase::Unspecified) {
+        h::Phase::Unspecified | h::Phase::Seeding => hh::Phase::Seeding,
+        h::Phase::Immutable => hh::Phase::Immutable,
+        h::Phase::Volatile => hh::Phase::Volatile,
     }
 }
 
@@ -71,11 +71,11 @@ fn scheme_dto(s: i32) -> hh::Scheme {
 }
 
 fn health_response_dto(resp: h::HealthResponse) -> Result<hh::HealthResponse> {
-    let h::health_response::Mode::Run(r) = resp
-        .mode
-        .ok_or_else(|| Error::msg("HealthResponse has no mode"))?;
+    let h::health_response::Subcommand::Run(r) = resp
+        .subcommand
+        .ok_or_else(|| Error::msg("HealthResponse has no subcommand"))?;
     Ok(hh::HealthResponse::Run(hh::RunHealth {
-        stage: stage_dto(r.stage),
+        phase: phase_dto(r.phase),
         tip_slot: r.tip_slot,
         block_no: r.block_no,
         tip_hash: r
