@@ -39,8 +39,7 @@ use amaru_kernel::cardano::protocol_version::ProtocolVersion;
 use amaru_kernel::cardano::verification_key::VerificationKey;
 use amaru_kernel::cardano::vrf_cert::VrfCert;
 use amaru_kernel::{
-    BlockHeight, Bytes, Hash, Header, HeaderHash, NetworkPoint, ORIGIN_HASH, Point, PoolId,
-    RawBlock, Slot,
+    BlockHeight, Bytes, Hash, Header, HeaderHash, NetworkPoint, ORIGIN_HASH, Point, PoolId, RawBlock, Slot, vrf,
 };
 use amaru_ouroboros_traits::stores::chain_store::{
     BaseReadChainStore, ReadChainStore, WriteChainStore,
@@ -123,7 +122,7 @@ fn header_from_row(
         slot,
         prev_hash: Some(Hash::from(<[u8; 32]>::try_from(prev_hash).ok()?)),
         issuer_verification_key: VerificationKey::zeroes(),
-        vrf_verification_key: VerificationKey::zeroes(),
+        vrf_verification_key: vrf::PublicKey::zeroes(),
         vrf_result: VrfCert {
             output: Bytes::from(vec![]),
             proof: FixedBytes::zeroes(),
@@ -594,7 +593,7 @@ mod serde_proof {
             slot: 138_184_336,
             prev_hash: Some(prev),
             issuer_verification_key: VerificationKey::zeroes(),
-            vrf_verification_key: VerificationKey::zeroes(),
+            vrf_verification_key: amaru_kernel::vrf::PublicKey::zeroes(),
             vrf_result: VrfCert {
                 output: Bytes::from(vec![]),
                 proof: FixedBytes::zeroes(),

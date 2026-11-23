@@ -22,7 +22,6 @@
 
 use amaru_kernel::MemoizedPlutusData;
 use amaru_kernel::address::Address;
-use amaru_kernel::cardano::block::Block;
 use amaru_kernel::cardano::era_name::EraName;
 use amaru_kernel::cardano::fixed_bytes::FixedBytes;
 use amaru_kernel::cardano::header::{Header, KesSignature};
@@ -38,8 +37,11 @@ use amaru_kernel::cardano::value::Value;
 use amaru_kernel::cardano::vrf_cert::{VRF_PROOF, VrfCert};
 use amaru_kernel::cardano::witness_set::WitnessSet;
 use amaru_kernel::{
-    Bytes, Ed25519Signature, Hash, Int, KesPeriod, NonEmptyVec, VerificationKey, cbor,
+    BlockBodyBuilder, BlockBodyCommitment, BlockBuilderConstraints, Bytes, Ed25519Signature,
+    Epoch, EraBound, EraHistory, EraParams, EraSummary, Hash, Int, KesPeriod, NonEmptyVec, Slot,
+    VerificationKey, cbor, vrf,
 };
+use std::time::Duration;
 
 fn address(tail: u8) -> Address {
     // Enterprise key address (type id 0b0110), testnet network id 0: header
@@ -175,14 +177,20 @@ fn main() -> anyhow::Result<()> {
         auxiliary_data: None,
     };
 
-    let (block_body_hash, block_body_size) = Block::body_commitment(&[tx0.clone(), tx1.clone()])?;
+    let txs = [tx0, tx1];
+    let body_parts =
+        BlockBodyBuilder::try_from_iter(&txs, &BlockBuilderConstraints::unlimited())?.finalize()?;
+    let BlockBodyCommitment {
+        hash: block_body_hash,
+        size: block_body_size,
+    } = body_parts.commitment();
 
     let header_body = HeaderBody {
         block_number: 1,
         slot: 1,
         prev_hash: None,
         issuer_verification_key: VerificationKey::zeroes(),
-        vrf_verification_key: VerificationKey::zeroes(),
+        vrf_verification_key: vrf::PublicKey::zeroes(),
         vrf_result: VrfCert {
             output: Bytes::default(),
             proof: FixedBytes::<VRF_PROOF>::zeroes(),
@@ -199,19 +207,32 @@ fn main() -> anyhow::Result<()> {
     };
     let header = Header::new(header_body, KesSignature::zeroes());
 
-    let block = Block::from_transactions(header, vec![tx0, tx1])?;
-
     // Same wire shape blockfetch delivers: `[era_tag, block_term]` (see
-    // `amaru_kernel::cardano::network_block::NetworkBlock`), era tag hardcoded
-    // to Conway regardless of the dummy slot (same as the old pallas-era
-    // tuple `(7u8, block)` this replaces).
-    let bytes = cbor::to_cbor(&(EraName::Conway, block));
+    // `amaru_kernel::cardano::network_block::NetworkBlock`). `try_into_block`
+    // derives the era tag from the slot, so hand it a single-era Conway
+    // history to keep the tag Conway regardless of the dummy slot.
+    let conway_only = EraHistory::new(
+        &[EraSummary {
+            start: EraBound {
+                time: Duration::from_secs(0),
+                slot: Slot::from(0),
+                epoch: Epoch::from(0),
+            },
+            end: None,
+            params: EraParams {
+                epoch_size_slots: 432_000,
+                slot_length: Duration::from_secs(1),
+                era_name: EraName::Conway,
+            },
+        }],
+        Slot::from(129_600),
+    );
+    let raw_block = body_parts.try_into_block(&header, &conway_only)?;
+    let bytes: Vec<u8> = raw_block.as_ref().to_vec();
 
     // Round-trip through the real decode path, exactly like a block fetched
     // from the wire, so this is genuinely well-formed, not just assumed so.
-    let network_block = amaru_kernel::cardano::network_block::NetworkBlock::try_from(
-        amaru_kernel::RawBlock::from(bytes.as_slice()),
-    )?;
+    let network_block = amaru_kernel::cardano::network_block::NetworkBlock::try_from(raw_block)?;
     let decoded = network_block.decode_block()?;
     assert_eq!(decoded.transaction_bodies.len(), 2);
     let tx_count = (&decoded).into_iter().count();
