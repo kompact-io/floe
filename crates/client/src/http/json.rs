@@ -5,6 +5,7 @@ use crate::error::{Error, OpError, Result};
 use crate::{search_utxos, submit_tx};
 
 use super::common;
+use super::common::Reply;
 use super::json_wire::{decode, decode_opt};
 use crate::common::Backend;
 use floe_dto_http::health::{HEALTH_PATH, HealthResponse, METRICS_PATH, MetricsResponse};
@@ -37,11 +38,11 @@ impl Client {
     }
 
     async fn fetch<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
-        let (status, body) = self.http.get(&self.base, path, "application/json").await?;
-        decode(status, &body)
+        let reply = self.http.get(&self.base, path, "application/json").await?;
+        decode(reply)
     }
 
-    async fn post<Req: serde::Serialize>(&self, path: &str, req: &Req) -> Result<(u16, Vec<u8>)> {
+    async fn post<Req: serde::Serialize>(&self, path: &str, req: &Req) -> Result<Reply> {
         let body = serde_json::to_vec(req)?;
         self.http
             .post(
@@ -59,8 +60,8 @@ impl Client {
         path: &str,
         req: &Req,
     ) -> Result<Resp, E> {
-        let (status, body) = self.post(path, req).await.map_err(Error::widen)?;
-        decode(status, &body)
+        let reply = self.post(path, req).await.map_err(Error::widen)?;
+        decode(reply)
     }
 
     /// floe's `not_found` -> `Ok(None)`, for `read_tx`/`read_data`.
@@ -69,8 +70,8 @@ impl Client {
         path: &str,
         req: &Req,
     ) -> Result<Option<Resp>> {
-        let (status, body) = self.post(path, req).await?;
-        decode_opt(status, &body)
+        let reply = self.post(path, req).await?;
+        decode_opt(reply)
     }
 }
 
@@ -99,7 +100,7 @@ impl Backend for Client {
     }
 
     async fn submit_tx(&mut self, raw: Vec<u8>) -> Result<SubmitTxResponse, submit_tx::Error> {
-        let (status, body) = self
+        let reply = self
             .http
             .post(
                 &self.base,
@@ -110,7 +111,7 @@ impl Backend for Client {
             )
             .await
             .map_err(Error::widen)?;
-        decode(status, &body)
+        decode(reply)
     }
 
     async fn get_health(&mut self) -> Result<HealthResponse> {

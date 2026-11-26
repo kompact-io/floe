@@ -147,6 +147,10 @@ fn health_response_dto(resp: h::HealthResponse) -> Result<hh::HealthResponse> {
             .try_into()
             .map_err(|_| Error::msg("RunHealth.tip_hash must be 32 bytes"))?,
         peer_tip_block_no: r.peer_tip_block_no,
+        build: r.build.map(|b| hh::BuildInfo {
+            version: b.version,
+            rev: b.rev,
+        }),
     }))
 }
 

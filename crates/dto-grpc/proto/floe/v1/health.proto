@@ -25,6 +25,16 @@ message RunHealth {
   uint64 block_no = 3;
   bytes tip_hash = 4;
   uint64 peer_tip_block_no = 5;
+  // Which build is serving. Absent from a server that predates build
+  // reporting.
+  BuildInfo build = 6;
+}
+
+// Which build a server runs, from `floe-build-info`. For logs and display:
+// what a server supports shows in its responses, not here.
+message BuildInfo {
+  string version = 1; // The workspace version, e.g. `0.1.0`.
+  optional string rev = 2; // Full git commit, `-dirty` suffixed for a dirty tree. Absent if unknown.
 }
 
 message HealthResponse {

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+  "crates/build-info",
   "crates/client",
   "crates/dto-grpc",
   "crates/dto-http",
@@ -71,6 +72,7 @@ wasm-bindgen-futures = "0.4"
 zstd = "0.14"
 
 # WORKSPACE #
+floe-build-info = { path = "crates/build-info" }
 floe-client = { path = "crates/client" }
 floe-dto-grpc = { path = "crates/dto-grpc" }
 floe-dto-http = { path = "crates/dto-http" }

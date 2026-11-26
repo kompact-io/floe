@@ -32,6 +32,7 @@ fn build_router(state: Ctx) -> Router {
     Router::new()
         .route(HEALTH_PATH, get(health_handler))
         .route(METRICS_PATH, get(metrics_handler))
+        .layer(crate::serve::scheme::build_header_layer())
         .with_state(state)
 }
 

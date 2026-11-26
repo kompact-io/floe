@@ -151,6 +151,7 @@ fn build_router(state: Ctx, formats: HttpFormats) -> Router {
         .fallback(fallback_handler)
         .layer(cors_layer())
         .layer(Extension(formats))
+        .layer(crate::serve::scheme::build_header_layer())
         .with_state(state)
 }
 
@@ -693,6 +694,11 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(
+            resp.headers()[floe_build_info::HEADER],
+            floe_build_info::VERSION_LINE,
+            "every response, errors included, says which build sent it"
+        );
         let (status, bytes) = body_of(resp).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         let body: ErrorBody = serde_json::from_slice(&bytes).unwrap();

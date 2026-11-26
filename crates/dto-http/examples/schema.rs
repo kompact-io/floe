@@ -10,7 +10,7 @@
 
 use floe_dto_http::{ErrorBody, Reason};
 use floe_dto_http::cardano::{Asset, Datum, Multiasset, Script, ScriptLang, TxInput, TxOutput};
-use floe_dto_http::health::{HealthResponse, MetricsResponse, RequestCount, RunHealth};
+use floe_dto_http::health::{BuildInfo, HealthResponse, MetricsResponse, RequestCount, RunHealth};
 use floe_dto_http::query::{
     Address, AnyChainDatum, ChainPoint, ReadDataRequest, ReadDataResponse, ReadTxRequest,
     ReadTxResponse, ReadUtxosRequest, ReadUtxosResponse, SearchUtxosRequest, SearchUtxosResponse,
@@ -56,6 +56,7 @@ fn main() {
     entry!(types, ErrorBody);
     entry!(types, Reason);
     entry!(types, RunHealth);
+    entry!(types, BuildInfo);
     entry!(types, HealthResponse);
     entry!(types, RequestCount);
     entry!(types, MetricsResponse);

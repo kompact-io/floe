@@ -147,6 +147,10 @@ impl Health {
             block_no: self.block_no.load(Ordering::Relaxed),
             tip_hash: *self.tip_hash.lock().unwrap(),
             peer_tip_block_no: self.peer_tip_block_no.load(Ordering::Relaxed),
+            build: Some(floe_dto_http::health::BuildInfo {
+                version: floe_build_info::VERSION.to_string(),
+                rev: floe_build_info::REV.map(str::to_string),
+            }),
         }
     }
 }

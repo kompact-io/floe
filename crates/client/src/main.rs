@@ -213,7 +213,7 @@ async fn dispatch<B: Backend>(client: &mut B, cmd: Command) -> Result<Output> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let cli = floe_build_info::parse::<Cli>();
 
     // Pure local computation, no server/scheme involved -- handled
     // before any client is constructed, so it works with no

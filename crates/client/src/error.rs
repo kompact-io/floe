@@ -45,11 +45,25 @@ pub enum Error<E = Infallible> {
     Unrecognized(ErrorBody),
     /// Out of scope: a non-2xx HTTP response whose body isn't a floe
     /// `ErrorBody` (a proxy or load balancer answered, say).
-    #[error("unexpected http {status} response: {}", snippet(body))]
-    UnexpectedHttp { status: u16, body: Vec<u8> },
+    /// `server_build` is the response's `floe-build` header, if any.
+    #[error(
+        "unexpected http {status} response: {} ({})",
+        snippet(body),
+        build_note(server_build.as_deref())
+    )]
+    UnexpectedHttp {
+        status: u16,
+        body: Vec<u8>,
+        server_build: Option<String>,
+    },
     /// Out of scope: a gRPC status with no floe `ErrorInfo` details.
+    /// [`Error::server_build`] reads its `floe-build` metadata.
     #[cfg(feature = "grpc")]
-    #[error("unexpected grpc status: {0}")]
+    #[error(
+        "unexpected grpc status: {} ({})",
+        .0,
+        build_note(grpc_server_build(.0))
+    )]
     UnexpectedGrpc(tonic::Status),
 
     #[error("{0}")]
@@ -94,6 +108,27 @@ fn snippet(body: &[u8]) -> String {
         Some((i, _)) => format!("{}...", &text[..i]),
         None => text.into_owned(),
     }
+}
+
+/// Which build answered, for the out-of-scope errors' `Display`: an
+/// error a client can't classify is most often a server older or newer
+/// than it expects, so the log line says which server it was.
+fn build_note(server_build: Option<&str>) -> String {
+    match server_build {
+        Some(b) => format!("server build {b}, client build {}", floe_build_info::VERSION_LINE),
+        None => format!(
+            "no {} header: not floe, or a floe that predates it; client build {}",
+            floe_build_info::HEADER,
+            floe_build_info::VERSION_LINE
+        ),
+    }
+}
+
+#[cfg(feature = "grpc")]
+fn grpc_server_build(s: &tonic::Status) -> Option<&str> {
+    s.metadata()
+        .get(floe_build_info::HEADER)
+        .and_then(|v| v.to_str().ok())
 }
 
 /// In scope, any RPC.
@@ -250,6 +285,18 @@ impl<E> Error<E> {
         }
     }
 
+    /// The `floe-build` header of the response behind an out-of-scope
+    /// error: which server build answered. `None` if it sent none, or
+    /// for any other kind of error.
+    pub fn server_build(&self) -> Option<&str> {
+        match self {
+            Error::UnexpectedHttp { server_build, .. } => server_build.as_deref(),
+            #[cfg(feature = "grpc")]
+            Error::UnexpectedGrpc(s) => grpc_server_build(s),
+            _ => None,
+        }
+    }
+
     /// Converts the `Op` payload, keeping every other variant -- e.g. to
     /// bring two RPCs' errors under one type of the caller's.
     pub fn map_op<F>(self, f: impl FnOnce(E) -> F) -> Error<F> {
@@ -257,7 +304,15 @@ impl<E> Error<E> {
             Error::Op(e) => Error::Op(f(e)),
             Error::Common(c) => Error::Common(c),
             Error::Unrecognized(b) => Error::Unrecognized(b),
-            Error::UnexpectedHttp { status, body } => Error::UnexpectedHttp { status, body },
+            Error::UnexpectedHttp {
+                status,
+                body,
+                server_build,
+            } => Error::UnexpectedHttp {
+                status,
+                body,
+                server_build,
+            },
             #[cfg(feature = "grpc")]
             Error::UnexpectedGrpc(s) => Error::UnexpectedGrpc(s),
             Error::Message(m) => Error::Message(m),
@@ -377,6 +432,27 @@ mod tests {
     fn a_reason_from_a_newer_server_is_unrecognized() {
         let e: Error = classify(body(Reason::Unknown("from_the_future".into()), None));
         assert!(matches!(e, Error::Unrecognized(_)));
+    }
+
+    #[test]
+    fn an_unexpected_response_names_both_builds() {
+        let e: Error = Error::UnexpectedHttp {
+            status: 502,
+            body: b"<html>bad gateway</html>".to_vec(),
+            server_build: None,
+        };
+        let text = e.to_string();
+        assert!(text.contains("no floe-build header"), "{text}");
+        assert!(text.contains(floe_build_info::VERSION_LINE), "{text}");
+        assert_eq!(e.server_build(), None);
+
+        let e: Error = Error::UnexpectedHttp {
+            status: 404,
+            body: vec![],
+            server_build: Some("0.0.9 (1234567)".into()),
+        };
+        assert!(e.to_string().contains("server build 0.0.9 (1234567)"));
+        assert_eq!(e.server_build(), Some("0.0.9 (1234567)"));
     }
 
     #[test]

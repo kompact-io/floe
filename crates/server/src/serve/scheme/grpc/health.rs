@@ -36,6 +36,10 @@ fn health_response_proto(dto: HealthResponse) -> h::HealthResponse {
             block_no: r.block_no,
             tip_hash: r.tip_hash.to_vec(),
             peer_tip_block_no: r.peer_tip_block_no,
+            build: r.build.map(|b| h::BuildInfo {
+                version: b.version,
+                rev: b.rev,
+            }),
         }),
     };
     h::HealthResponse {

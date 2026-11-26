@@ -1,0 +1,16 @@
+[package]
+name = "floe-build-info"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+
+# Which build this is: version plus git commit, the same for every floe
+# executable (`-v`/`--version`), the server's `/health` and its
+# `floe-build` response header. See `src/lib.rs`.
+
+[features]
+# `parse`: clap integration for the binaries that use clap.
+clap = ["dep:clap"]
+
+[dependencies]
+clap = { workspace = true, optional = true }

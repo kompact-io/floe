@@ -387,7 +387,7 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let cli = Cli::parse();
+    let cli = floe_build_info::parse::<Cli>();
     let pay_hash = resolve_hash(&cli)?;
 
     let schemes = cli.scheme.selected();

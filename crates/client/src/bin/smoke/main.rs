@@ -688,7 +688,7 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let cli = Cli::parse();
+    let cli = floe_build_info::parse::<Cli>();
 
     if cli.submit && cli.skey.is_none() {
         anyhow::bail!("--submit requires --skey (or $FLOE_SMOKE_SKEY)");

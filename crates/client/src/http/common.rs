@@ -23,3 +23,13 @@ pub fn base_url(server: &str) -> String {
         format!("http://{server}")
     }
 }
+
+/// One HTTP response, as the scheme modules need it.
+pub struct Reply {
+    pub status: u16,
+    pub body: Vec<u8>,
+    /// The `floe-build` header (`floe_build_info::HEADER`): which server
+    /// build answered. `None` from a server that predates it -- or from
+    /// something that isn't floe at all.
+    pub server_build: Option<String>,
+}

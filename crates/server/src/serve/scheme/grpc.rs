@@ -58,6 +58,7 @@ pub async fn serve(addr: &str, ctx: Ctx) -> Result<()> {
     let addr = addr.parse()?;
     info!(%addr, max_page_size = ctx.max_page_size, "grpc server listening");
     let server = Server::builder()
+        .layer(crate::serve::scheme::build_header_layer())
         .layer(crate::metrics::MetricsLayer::new(
             ctx.requests.clone(),
             crate::metrics::Scheme::Grpc,

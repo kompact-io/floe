@@ -40,6 +40,9 @@ required-features = ["clap", "tracing", "serde_json", "anyhow"]
 # (etc.) pulls none in. Each gets an implicit feature of its own name
 # from being an optional dep, same as `serde_json`.
 default = ["grpc", "http-json", "http-cbor", "clap", "tracing", "serde_json", "anyhow"]
+# Turns on `floe-build-info`'s clap integration with clap itself, for the
+# bins' shared `-v`/`--version` (`floe_build_info::parse`).
+clap = ["dep:clap", "floe-build-info/clap"]
 grpc = ["dep:floe-dto-grpc", "dep:tonic"]
 # `serde_json` is a genuine lib dependency under this feature --
 # `http_json.rs` itself encodes/decodes with it, not just the bins'
@@ -57,6 +60,7 @@ tracing = ["dep:tracing", "dep:tracing-subscriber"]
 # Bin-only (see `[features]`'s doc comment) -- the lib uses `crate::Error`.
 anyhow = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }
+floe-build-info = { workspace = true }
 floe-dto-grpc = { workspace = true, optional = true }
 # `json`/`cbor`/`metrics` unconditionally, mirroring `floe-server`'s own
 # dependency line -- codec features, not a bin-vs-lib concern (cheap,

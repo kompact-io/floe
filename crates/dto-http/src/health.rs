@@ -103,6 +103,35 @@ pub struct RunHealth {
     pub tip_hash: [u8; 32],
     #[cfg_attr(feature = "cbor", n(4))]
     pub peer_tip_block_no: u64,
+    /// Which build is serving. `None` from a server that predates build
+    /// reporting -- itself worth knowing when debugging a mismatch.
+    #[cfg_attr(
+        feature = "json",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    #[cfg_attr(feature = "cbor", n(5))]
+    pub build: Option<BuildInfo>,
+}
+
+/// Mirrors `health.BuildInfo`: which build a server runs, from
+/// `floe-build-info`. For logs and display -- what a server supports
+/// shows in its responses, not here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[cfg_attr(feature = "cbor", derive(Encode, Decode))]
+pub struct BuildInfo {
+    /// The workspace version, e.g. `0.1.0`.
+    #[cfg_attr(feature = "cbor", n(0))]
+    pub version: String,
+    /// The full git commit, `-dirty` suffixed for a dirty tree. `None`
+    /// when the build couldn't tell.
+    #[cfg_attr(
+        feature = "json",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    #[cfg_attr(feature = "cbor", n(1))]
+    pub rev: Option<String>,
 }
 
 impl fmt::Display for RunHealth {
@@ -135,7 +164,18 @@ impl fmt::Display for RunHealth {
             self.tip_slot,
             self.block_no,
             hex::encode(self.tip_hash),
-        )
+        )?;
+        if let Some(b) = &self.build {
+            write!(
+                f,
+                "# HELP floe_build_info Which build is serving, as labels (value is always 1)\n\
+                 # TYPE floe_build_info gauge\n\
+                 floe_build_info{{version=\"{}\",rev=\"{}\"}} 1\n",
+                b.version,
+                b.rev.as_deref().unwrap_or("unknown"),
+            )?;
+        }
+        Ok(())
     }
 }
 

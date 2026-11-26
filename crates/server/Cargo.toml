@@ -29,6 +29,7 @@ amaru-ouroboros-traits = { workspace = true }
 anyhow = { workspace = true }
 axum = { workspace = true }
 clap = { workspace = true }
+floe-build-info = { workspace = true, features = ["clap"] }
 floe-dto-grpc = { workspace = true, optional = true }
 floe-dto-http = { workspace = true, features = ["json", "cbor", "metrics"] }
 floe-n2n = { workspace = true }
@@ -44,7 +45,8 @@ tikv-jemalloc-ctl = { workspace = true }
 tikv-jemallocator = { workspace = true }
 tokio = { workspace = true }
 tonic = { workspace = true, optional = true }
-tower = { workspace = true }
+# `util`: `MapResponseLayer`, for the `floe-build` header (`serve::scheme`).
+tower = { workspace = true, features = ["util"] }
 tower-http = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

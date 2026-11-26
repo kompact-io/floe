@@ -35,6 +35,7 @@ use floe_n2n::pipeline::HeaderEvent;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    floe_build_info::exit_if_version_requested("chain-store-probe");
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();

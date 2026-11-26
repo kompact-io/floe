@@ -1433,12 +1433,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "floe-build-info"
+version = "0.1.0"
+dependencies = [
+ "clap",
+]
+
+[[package]]
 name = "floe-client"
 version = "0.1.0"
 dependencies = [
  "amaru-kernel",
  "anyhow",
  "clap",
+ "floe-build-info",
  "floe-dto-grpc",
  "floe-dto-http",
  "gloo-net",
@@ -1525,6 +1533,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "floe-build-info",
  "floe-dto-grpc",
  "floe-dto-http",
  "floe-n2n",

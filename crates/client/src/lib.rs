@@ -6,6 +6,10 @@
 mod error;
 pub use error::{Common, Error, OpError, Result, search_utxos, submit_tx};
 
+/// This client's own build (version and commit), for a consumer to log
+/// alongside the server's (`RunHealth::build`, `Error::server_build`).
+pub use floe_build_info as build;
+
 mod common;
 pub use common::{Backend, Hash28, NetworkArg, TxHash, address_hashes, parse_hex};
 

@@ -14,6 +14,7 @@ use pallas_network::miniprotocols::{Point, chainsync::NextResponse};
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    floe_build_info::exit_if_version_requested("chainsync-probe");
     let mut args = std::env::args().skip(1);
     let addr = args
         .next()

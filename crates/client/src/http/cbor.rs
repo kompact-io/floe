@@ -4,7 +4,7 @@
 use crate::error::{Error, OpError, Result, classify};
 use crate::{search_utxos, submit_tx};
 
-use super::common;
+use super::common::{self, Reply};
 use crate::common::Backend;
 use floe_dto_http::health::{HEALTH_PATH, HealthResponse, METRICS_PATH, MetricsResponse};
 use floe_dto_http::query::{
@@ -33,15 +33,15 @@ impl Client {
     }
 
     async fn fetch<T: for<'b> minicbor::Decode<'b, ()>>(&self, path: &str) -> Result<T> {
-        let (status, body) = self.http.get(&self.base, path, "application/cbor").await?;
-        decode(status, &body)
+        let reply = self.http.get(&self.base, path, "application/cbor").await?;
+        decode(reply)
     }
 
     async fn post<Req: minicbor::Encode<()>>(
         &self,
         path: &str,
         req: &Req,
-    ) -> Result<(u16, Vec<u8>)> {
+    ) -> Result<Reply> {
         let mut body = Vec::new();
         minicbor::encode(req, &mut body)?;
         self.http
@@ -64,8 +64,8 @@ impl Client {
         path: &str,
         req: &Req,
     ) -> Result<Resp, E> {
-        let (status, body) = self.post(path, req).await.map_err(Error::widen)?;
-        decode(status, &body)
+        let reply = self.post(path, req).await.map_err(Error::widen)?;
+        decode(reply)
     }
 
     /// floe's `not_found` -> `Ok(None)`, for `read_tx`/`read_data`.
@@ -74,38 +74,36 @@ impl Client {
         path: &str,
         req: &Req,
     ) -> Result<Option<Resp>> {
-        let (status, body) = self.post(path, req).await?;
-        if !(200..300).contains(&status) {
-            return match minicbor::decode::<ErrorBody>(&body) {
+        let reply = self.post(path, req).await?;
+        if !(200..300).contains(&reply.status) {
+            return match minicbor::decode::<ErrorBody>(&reply.body) {
                 Ok(b) if b.reason == Reason::NotFound => Ok(None),
                 Ok(b) => Err(classify(b)),
-                Err(_) => Err(unexpected(status, &body)),
+                Err(_) => Err(unexpected(reply)),
             };
         }
-        Ok(Some(minicbor::decode(&body)?))
+        Ok(Some(minicbor::decode(&reply.body)?))
     }
 }
 
 /// A 2xx body decodes as `T`. Anything else is floe's typed error if
 /// the body decodes as `ErrorBody` (sorted by `classify`), and
 /// `UnexpectedHttp` if it doesn't -- never a message read out of bytes.
-fn decode<T: for<'b> minicbor::Decode<'b, ()>, E: OpError>(
-    status: u16,
-    body: &[u8],
-) -> Result<T, E> {
-    if !(200..300).contains(&status) {
-        return Err(match minicbor::decode::<ErrorBody>(body) {
+fn decode<T: for<'b> minicbor::Decode<'b, ()>, E: OpError>(reply: Reply) -> Result<T, E> {
+    if !(200..300).contains(&reply.status) {
+        return Err(match minicbor::decode::<ErrorBody>(&reply.body) {
             Ok(b) => classify(b),
-            Err(_) => unexpected(status, body),
+            Err(_) => unexpected(reply),
         });
     }
-    Ok(minicbor::decode(body)?)
+    Ok(minicbor::decode(&reply.body)?)
 }
 
-fn unexpected<E>(status: u16, body: &[u8]) -> Error<E> {
+fn unexpected<E>(reply: Reply) -> Error<E> {
     Error::UnexpectedHttp {
-        status,
-        body: body.to_vec(),
+        status: reply.status,
+        body: reply.body,
+        server_build: reply.server_build,
     }
 }
 
@@ -134,7 +132,7 @@ impl Backend for Client {
     }
 
     async fn submit_tx(&mut self, raw: Vec<u8>) -> Result<SubmitTxResponse, submit_tx::Error> {
-        let (status, body) = self
+        let reply = self
             .http
             .post(
                 &self.base,
@@ -145,7 +143,7 @@ impl Backend for Client {
             )
             .await
             .map_err(Error::widen)?;
-        decode(status, &body)
+        decode(reply)
     }
 
     async fn get_health(&mut self) -> Result<HealthResponse> {

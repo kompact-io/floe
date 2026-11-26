@@ -132,6 +132,7 @@ fn transaction_body(
 }
 
 fn main() -> anyhow::Result<()> {
+    floe_build_info::exit_if_version_requested("synth-fixtures");
     // tx0: valid. Output 0 carries a hash-kind datum (DatumOption::Hash);
     // the witness set carries a floating plutus_data (the normal case per
     // PLAN.md: "a hash datum's preimage usually appears in the spending tx").

@@ -77,6 +77,7 @@ fn describe(txid: &[u8], ix: u16, o: &TxOut) -> String {
 }
 
 fn main() -> Result<()> {
+    floe_build_info::exit_if_version_requested("seed-probe");
     let mut args = std::env::args().skip(1);
     let archive = args.next().ok_or_else(|| {
         anyhow!("usage: <snapshot.tar.zst> [--peer host:port --magic N [--blocks N]]")

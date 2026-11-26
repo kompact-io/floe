@@ -509,6 +509,23 @@ async fn grpc_backend_full_round_trip() {
     assert_full_round_trip(&mut client).await;
 }
 
+/// The server reports its build in health, and it's the same build as
+/// this test (one workspace build). Over gRPC, where `GetHealth` shares
+/// the query listener.
+#[tokio::test]
+async fn grpc_health_reports_the_servers_build() {
+    let db = TempDb::create();
+    seed(db.path());
+    let server = ServerProc::spawn(db.path());
+    let mut client = floe_client::grpc::Client::connect(&format!("http://{}", server.addr))
+        .await
+        .unwrap();
+    let floe_dto_http::health::HealthResponse::Run(health) = client.get_health().await.unwrap();
+    let build = health.build.expect("the server reports its build");
+    assert_eq!(build.version, floe_client::build::VERSION);
+    assert_eq!(build.rev.as_deref(), floe_client::build::REV);
+}
+
 #[tokio::test]
 async fn http_json_backend_full_round_trip() {
     let db = TempDb::create();

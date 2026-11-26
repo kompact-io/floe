@@ -128,7 +128,7 @@ fn main() -> Result<()> {
         )
         .init();
 
-    match Cli::parse().command {
+    match floe_build_info::parse::<Cli>().command {
         Command::Run(args) => run(args),
         Command::Tip(args) => tip(args),
     }

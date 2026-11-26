@@ -13,6 +13,7 @@ use pallas_network::facades::PeerClient;
 use pallas_network::miniprotocols::Point;
 
 #[derive(Parser)]
+#[command(name = "peer-tip")]
 struct Cli {
     /// Peer address, host:port.
     #[arg(long)]
@@ -24,7 +25,7 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args = Cli::parse();
+    let args = floe_build_info::parse::<Cli>();
     let mut peer = PeerClient::connect(&args.peer, args.magic).await?;
     let (_, tip) = peer.chainsync().find_intersect(vec![Point::Origin]).await?;
 

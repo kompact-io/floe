@@ -16,6 +16,14 @@
       let
         pkgs = nixpkgs.legacyPackages.${system};
 
+        # The commit every executable reports (`-v`/`--version`, `/health`,
+        # the `floe-build` header) -- read by `crates/build-info/build.rs`,
+        # since a Nix build has no `.git` to ask. `dirtyRev` is
+        # `<rev>-dirty`, git's own `describe --dirty` convention. Set only
+        # on the final `buildPackage`s, never on `buildDepsOnly`, so the
+        # dependency artifacts stay cached across commits.
+        revEnv = { FLOE_REV = self.rev or self.dirtyRev or ""; };
+
         src = nixpkgs.lib.fileset.toSource {
           root = ./.;
           fileset = nixpkgs.lib.fileset.unions [
@@ -37,7 +45,7 @@
             } // extraArgs;
             cargoArtifacts = craneLib.buildDepsOnly commonArgs;
             mkPkg = { pname, cargoExtraArgs }:
-              craneLib.buildPackage (commonArgs // { inherit pname cargoArtifacts cargoExtraArgs; version = "0.1.0"; });
+              craneLib.buildPackage (commonArgs // revEnv // { inherit pname cargoArtifacts cargoExtraArgs; version = "0.1.0"; });
           in
           rec {
             inherit commonArgs cargoArtifacts craneLib;
@@ -72,7 +80,7 @@
           doCheck = false;
         };
         wasmCargoArtifacts = wasmCraneLib.buildDepsOnly wasmCommonArgs;
-        floe-client-wasm-raw = wasmCraneLib.buildPackage (wasmCommonArgs // {
+        floe-client-wasm-raw = wasmCraneLib.buildPackage (wasmCommonArgs // revEnv // {
           cargoArtifacts = wasmCargoArtifacts;
         });
         floe-client-wasm = pkgs.runCommand "floe-client-wasm" { nativeBuildInputs = [ pkgs.wasm-bindgen-cli ]; } ''
