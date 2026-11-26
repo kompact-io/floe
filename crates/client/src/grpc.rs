@@ -7,7 +7,12 @@
 
 use tonic::transport::{Channel, ClientTlsConfig};
 
-use crate::error::{Error, Result};
+use crate::error::{Error, OpError, Result, classify};
+use crate::{search_utxos, submit_tx};
+use floe_dto_grpc::floe::v1::error as fe;
+use floe_dto_grpc::google::rpc::{ErrorInfo, Status as RpcStatus};
+use floe_dto_grpc::prost::Message;
+use floe_dto_http::{ErrorBody, Reason};
 
 use floe_dto_grpc::floe::v1::cardano as c;
 use floe_dto_grpc::floe::v1::health as h;
@@ -52,6 +57,62 @@ impl Client {
             submit: SubmitServiceClient::new(channel.clone()),
             health: HealthServiceClient::new(channel),
         })
+    }
+}
+
+// --- error decoding ------------------------------------------------------
+//
+// floe puts a `google.rpc.Status` in `grpc-status-details-bin`, whose
+// `details` hold a `google.rpc.ErrorInfo` (`domain = fe::DOMAIN`) and,
+// for the stale reasons, an `fe::Stale` -- see `floe.v1.error`. That
+// becomes the same `ErrorBody` the HTTP schemes decode, so every scheme
+// classifies identically. A status without it isn't floe's:
+// `Error::UnexpectedGrpc`.
+
+/// The proto reason name as `floe_dto_http::Reason`. An explicit match
+/// over the proto enum, which is the definition on this side; a name
+/// the enum doesn't know stays `Reason::Unknown`, verbatim.
+fn reason_dto(name: &str) -> Reason {
+    match fe::Reason::from_str_name(name) {
+        Some(fe::Reason::InvalidArgument) => Reason::InvalidArgument,
+        Some(fe::Reason::NotFound) => Reason::NotFound,
+        Some(fe::Reason::NotReady) => Reason::NotReady,
+        Some(fe::Reason::SinceTooOld) => Reason::SinceTooOld,
+        Some(fe::Reason::SinceRolledBack) => Reason::SinceRolledBack,
+        Some(fe::Reason::SinceUnknown) => Reason::SinceUnknown,
+        Some(fe::Reason::TxRejected) => Reason::TxRejected,
+        Some(fe::Reason::SubmitUnavailable) => Reason::SubmitUnavailable,
+        Some(fe::Reason::Unimplemented) => Reason::Unimplemented,
+        Some(fe::Reason::Internal) => Reason::Internal,
+        Some(fe::Reason::Unspecified) | None => Reason::Unknown(name.to_string()),
+    }
+}
+
+/// floe's typed error, if `s` carries one.
+fn floe_body(s: &tonic::Status) -> Option<ErrorBody> {
+    let rpc = RpcStatus::decode(s.details()).ok()?;
+    let info = rpc
+        .details
+        .iter()
+        .filter_map(|a| a.to_msg::<ErrorInfo>().ok())
+        .find(|i| i.domain == fe::DOMAIN)?;
+    let oldest_retained = rpc
+        .details
+        .iter()
+        .find_map(|a| a.to_msg::<fe::Stale>().ok())
+        .and_then(|st| st.oldest_retained)
+        .map(|p| chain_point_dto(Some(p)));
+    Some(ErrorBody {
+        error: s.message().to_string(),
+        reason: reason_dto(&info.reason),
+        oldest_retained,
+    })
+}
+
+fn from_status<E: OpError>(s: tonic::Status) -> Error<E> {
+    match floe_body(&s) {
+        Some(b) => classify(b),
+        None => Error::UnexpectedGrpc(s),
     }
 }
 
@@ -348,7 +409,8 @@ impl Backend for Client {
                 keys: req.keys.into_iter().map(txo_ref_to_grpc).collect(),
                 field_mask: None,
             })
-            .await?
+            .await
+            .map_err(from_status)?
             .into_inner();
         Ok(hq::ReadUtxosResponse {
             items: resp
@@ -363,18 +425,20 @@ impl Backend for Client {
     async fn search_utxos(
         &mut self,
         req: hq::SearchUtxosRequest,
-    ) -> Result<hq::SearchUtxosResponse> {
+    ) -> Result<hq::SearchUtxosResponse, search_utxos::Error> {
         let resp = self
             .query
             .search_utxos(search_utxos_request_to_grpc(&req))
-            .await?
+            .await
+            .map_err(from_status)?
             .into_inner();
         Ok(hq::SearchUtxosResponse {
             items: resp
                 .items
                 .into_iter()
                 .map(utxo_dto)
-                .collect::<Result<_>>()?,
+                .collect::<Result<_>>()
+                .map_err(Error::widen)?,
             ledger_tip: chain_point_dto(resp.ledger_tip),
             next_token: resp.next_token,
         })
@@ -406,8 +470,11 @@ impl Backend for Client {
                     ledger_tip: chain_point_dto(resp.ledger_tip),
                 }))
             }
-            Err(e) if e.code() == tonic::Code::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
+            Err(s) => match floe_body(&s) {
+                Some(b) if b.reason == Reason::NotFound => Ok(None),
+                Some(b) => Err(classify(b)),
+                None => Err(Error::UnexpectedGrpc(s)),
+            },
         }
     }
 
@@ -431,12 +498,18 @@ impl Backend for Client {
                     ledger_tip: chain_point_dto(resp.ledger_tip),
                 }))
             }
-            Err(e) if e.code() == tonic::Code::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
+            Err(s) => match floe_body(&s) {
+                Some(b) if b.reason == Reason::NotFound => Ok(None),
+                Some(b) => Err(classify(b)),
+                None => Err(Error::UnexpectedGrpc(s)),
+            },
         }
     }
 
-    async fn submit_tx(&mut self, raw: Vec<u8>) -> Result<hs::SubmitTxResponse> {
+    async fn submit_tx(
+        &mut self,
+        raw: Vec<u8>,
+    ) -> Result<hs::SubmitTxResponse, submit_tx::Error> {
         let resp = self
             .submit
             .submit_tx(SubmitTxRequest {
@@ -444,18 +517,29 @@ impl Backend for Client {
                     r#type: Some(any_chain_tx::Type::Raw(raw)),
                 }),
             })
-            .await?
+            .await
+            .map_err(from_status)?
             .into_inner();
         Ok(hs::SubmitTxResponse { r#ref: resp.r#ref })
     }
 
     async fn get_health(&mut self) -> Result<hh::HealthResponse> {
-        let resp = self.health.get_health(()).await?.into_inner();
+        let resp = self
+            .health
+            .get_health(())
+            .await
+            .map_err(from_status)?
+            .into_inner();
         health_response_dto(resp)
     }
 
     async fn get_metrics(&mut self) -> Result<hh::MetricsResponse> {
-        let resp = self.health.get_metrics(()).await?.into_inner();
+        let resp = self
+            .health
+            .get_metrics(())
+            .await
+            .map_err(from_status)?
+            .into_inner();
         Ok(metrics_response_dto(resp))
     }
 }

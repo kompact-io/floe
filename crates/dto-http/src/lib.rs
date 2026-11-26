@@ -21,13 +21,16 @@
 //! (`#[cbor(with = "minicbor::bytes")]`) under `cbor`.
 
 #[cfg(feature = "json")]
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serializer};
 
 pub mod cardano;
+pub mod error;
 #[cfg(feature = "metrics")]
 pub mod health;
 pub mod query;
 pub mod submit;
+
+pub use error::{ErrorBody, Reason};
 
 pub type TxHash = [u8; 32];
 
@@ -85,12 +88,3 @@ pub(crate) fn de_hex_array_opt<'de, D: Deserializer<'de>, const N: usize>(
     .transpose()
 }
 
-/// gRPC carries its errors as `tonic::Status` instead.
-#[derive(Debug, Clone)]
-#[cfg_attr(feature = "json", derive(Serialize, Deserialize))]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "cbor", derive(minicbor::Encode, minicbor::Decode))]
-pub struct ErrorBody {
-    #[cfg_attr(feature = "cbor", n(0))]
-    pub error: String,
-}

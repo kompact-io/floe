@@ -4,7 +4,9 @@
 //! `Ctx`; `submit` is its supporting piece.
 
 pub mod ctx;
+pub mod error;
 pub mod scheme;
 pub mod submit;
 
 pub use ctx::Ctx;
+pub use error::Error;

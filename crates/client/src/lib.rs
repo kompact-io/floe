@@ -4,7 +4,7 @@
 //! AnyClient, connect}` picks one from flags.
 
 mod error;
-pub use error::{Error, Result};
+pub use error::{Common, Error, OpError, Result, search_utxos, submit_tx};
 
 mod common;
 pub use common::{Backend, Hash28, NetworkArg, TxHash, address_hashes, parse_hex};

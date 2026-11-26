@@ -1,0 +1,16 @@
+// Vendored subset of googleapis' `google/rpc/error_details.proto`
+// (https://github.com/googleapis/googleapis, Apache-2.0): only
+// `ErrorInfo`. Same package, name and field numbers as upstream -- see
+// `status.proto`'s header.
+
+syntax = "proto3";
+
+package google.rpc;
+
+// The reason for an error, with its domain and structured metadata
+// (AIP-193). `reason` is UPPER_SNAKE_CASE and unique within `domain`.
+message ErrorInfo {
+  string reason = 1;
+  string domain = 2;
+  map<string, string> metadata = 3;
+}

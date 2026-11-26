@@ -1,0 +1,48 @@
+// floe's own addition (not part of the UTxORPC spec): the typed errors
+// every floe RPC can fail with.
+//
+// Carried the standard gRPC way: the `Status` code says the category,
+// and `grpc-status-details-bin` holds a `google.rpc.Status` whose
+// `details` include a `google.rpc.ErrorInfo` with `domain = DOMAIN`
+// and `reason` set to one of `Reason`'s value names below. Reasons
+// that carry more (the stale-`since` ones) add a typed detail message
+// from this file alongside it. A status without that `ErrorInfo` is
+// not floe's (a proxy, the transport) and clients treat it as opaque.
+//
+// HTTP carries the same reasons, lower-cased, in `floe-dto-http`'s
+// `ErrorBody` -- a separate definition, kept in step by floe-server's
+// tests.
+
+syntax = "proto3";
+
+package floe.v1.error;
+
+import "floe/v1/query.proto";
+
+// `google.rpc.ErrorInfo.domain` for every floe error.
+// (Proto has no string constants; the value is "floe.kompact.io".)
+
+// `google.rpc.ErrorInfo.reason` values. Which an RPC can return is part
+// of that RPC's contract -- see each RPC's doc in `query.proto` /
+// `submit.proto`. Every RPC can also return NOT_READY,
+// INVALID_ARGUMENT, UNIMPLEMENTED and INTERNAL.
+enum Reason {
+  REASON_UNSPECIFIED = 0;
+  INVALID_ARGUMENT = 1; // INVALID_ARGUMENT: the request is malformed.
+  NOT_FOUND = 2; // NOT_FOUND: ReadData/ReadTx found nothing for the key.
+  NOT_READY = 3; // UNAVAILABLE: still catching up; retry later.
+  SINCE_TOO_OLD = 4; // OUT_OF_RANGE: SearchUtxos `since` predates retained history. Detail: `Stale`.
+  SINCE_ROLLED_BACK = 5; // ABORTED: SearchUtxos `since` is within retained history but not on chain. Detail: `Stale`.
+  SINCE_UNKNOWN = 6; // OUT_OF_RANGE: SearchUtxos `since.hash` not found and no `since.slot` to classify it by.
+  TX_REJECTED = 7; // INVALID_ARGUMENT: SubmitTx's tx didn't decode, or amaru rejected it. `message` is the reason.
+  SUBMIT_UNAVAILABLE = 8; // UNAVAILABLE: amaru's submit-api is unreachable.
+  UNIMPLEMENTED = 9; // UNIMPLEMENTED: the RPC, or this request shape, isn't supported.
+  INTERNAL = 10; // INTERNAL: floe's own failure.
+}
+
+// Detail for SINCE_TOO_OLD and SINCE_ROLLED_BACK: the oldest block floe
+// still retains. A `since` at or after it is judged against retained
+// history, and the point itself is always a valid `since`.
+message Stale {
+  floe.v1.query.ChainPoint oldest_retained = 1;
+}

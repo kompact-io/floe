@@ -163,7 +163,7 @@ impl Backend for AnyClient {
     async fn search_utxos(
         &mut self,
         req: floe_dto_http::query::SearchUtxosRequest,
-    ) -> Result<floe_dto_http::query::SearchUtxosResponse> {
+    ) -> Result<floe_dto_http::query::SearchUtxosResponse, crate::search_utxos::Error> {
         delegate!(self, |c| c.search_utxos(req).await)
     }
     async fn read_data(
@@ -178,7 +178,10 @@ impl Backend for AnyClient {
     ) -> Result<Option<floe_dto_http::query::ReadTxResponse>> {
         delegate!(self, |c| c.read_tx(req).await)
     }
-    async fn submit_tx(&mut self, raw: Vec<u8>) -> Result<floe_dto_http::submit::SubmitTxResponse> {
+    async fn submit_tx(
+        &mut self,
+        raw: Vec<u8>,
+    ) -> Result<floe_dto_http::submit::SubmitTxResponse, crate::submit_tx::Error> {
         delegate!(self, |c| c.submit_tx(raw).await)
     }
     async fn get_health(&mut self) -> Result<floe_dto_http::health::HealthResponse> {

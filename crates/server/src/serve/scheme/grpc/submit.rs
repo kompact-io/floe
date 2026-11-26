@@ -1,13 +1,15 @@
 //! grpc::submit: `SubmitService` -- `SubmitTx` translates `Ctx::submit`'s
 //! scheme-agnostic `SubmitOutcome` into tonic's wire shape; every other
 //! RPC needs mempool visibility floe doesn't have and returns
-//! `Status::unimplemented`.
+//! `UNIMPLEMENTED`. Every error goes through `super::status`, so it carries
+//! floe's typed details (`TX_REJECTED`, `SUBMIT_UNAVAILABLE`, ...).
 
 use floe_dto_grpc::floe::v1::submit as s;
 use s::submit_service_server::SubmitService;
 use tonic::{Request, Response, Status};
 
 use crate::serve::ctx::Ctx;
+use crate::serve::error::Error;
 use crate::serve::submit::SubmitOutcome;
 
 #[tonic::async_trait]
@@ -16,7 +18,7 @@ impl SubmitService for Ctx {
         &self,
         _request: Request<s::EvalTxRequest>,
     ) -> Result<Response<s::EvalTxResponse>, Status> {
-        Err(Status::unimplemented(
+        Err(super::unimplemented(
             "EvalTx is not supported -- floe has no ledger state to evaluate against",
         ))
     }
@@ -28,14 +30,16 @@ impl SubmitService for Ctx {
         let req = request.into_inner();
         let raw = match req.tx.and_then(|tx| tx.r#type) {
             Some(s::any_chain_tx::Type::Raw(bytes)) => bytes,
-            None => return Err(Status::invalid_argument("tx.raw is required")),
+            None => return Err(super::invalid_argument("tx.raw is required")),
         };
         match self.submit(&raw).await {
             SubmitOutcome::Accepted { tx_hash } => {
                 Ok(Response::new(s::SubmitTxResponse { r#ref: tx_hash }))
             }
-            SubmitOutcome::Rejected { reason } => Err(Status::invalid_argument(reason)),
-            SubmitOutcome::Unavailable { reason } => Err(Status::unavailable(reason)),
+            SubmitOutcome::Rejected { reason } => Err(super::status(Error::TxRejected(reason))),
+            SubmitOutcome::Unavailable { reason } => {
+                Err(super::status(Error::SubmitUnavailable(reason)))
+            }
         }
     }
 
@@ -45,7 +49,7 @@ impl SubmitService for Ctx {
         &self,
         _request: Request<s::WaitForTxRequest>,
     ) -> Result<Response<Self::WaitForTxStream>, Status> {
-        Err(Status::unimplemented(
+        Err(super::unimplemented(
             "WaitForTx is not supported -- floe has no mempool visibility beyond submit/reject",
         ))
     }
@@ -54,7 +58,7 @@ impl SubmitService for Ctx {
         &self,
         _request: Request<s::ReadMempoolRequest>,
     ) -> Result<Response<s::ReadMempoolResponse>, Status> {
-        Err(Status::unimplemented(
+        Err(super::unimplemented(
             "ReadMempool is not supported -- floe has no mempool visibility beyond submit/reject",
         ))
     }
@@ -65,7 +69,7 @@ impl SubmitService for Ctx {
         &self,
         _request: Request<s::WatchMempoolRequest>,
     ) -> Result<Response<Self::WatchMempoolStream>, Status> {
-        Err(Status::unimplemented(
+        Err(super::unimplemented(
             "WatchMempool is not supported -- floe has no mempool visibility beyond submit/reject",
         ))
     }

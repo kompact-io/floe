@@ -2,21 +2,62 @@
 //! exposes a concrete type; callers (the bins, or any downstream
 //! consumer) add their own context/erasure on top, e.g. with `anyhow`
 //! at the edge, which converts any `std::error::Error` for free.
+//!
+//! # Two classes of error
+//!
+//! - **In scope**: floe's own typed errors, decoded from the response
+//!   (HTTP: `floe_dto_http::ErrorBody`; gRPC: `google.rpc.ErrorInfo`
+//!   details, see `floe-dto-grpc`'s `floe.v1.error`). Both schemes
+//!   decode into the same Rust types, so a consumer matches on them the
+//!   same way whichever scheme it uses:
+//!   - [`Error::Op`]: errors only this RPC returns, e.g.
+//!     [`search_utxos::Error`], [`submit_tx::Error`]. RPCs with none use
+//!     `Error<Infallible>` (the default), so `Op` can't occur.
+//!   - [`Error::Common`]: errors any RPC can return, [`Common`].
+//!   - [`Error::Unrecognized`]: floe's typed error, but not one this
+//!     RPC's contract lists, or a reason newer than this client. Kept
+//!     decoded, for logging.
+//! - **Out of scope**: everything else -- transport failures, an error
+//!   response that isn't floe's (a proxy's page: [`Error::UnexpectedHttp`],
+//!   a status without floe details: `Error::UnexpectedGrpc`), and
+//!   success bodies that fail to decode. Log and retry; never inspect.
+//!
+//! Nothing here reads meaning out of a message string: `message`
+//! fields are for humans.
 
+use std::convert::Infallible;
+
+use floe_dto_http::query::ChainPoint;
+use floe_dto_http::{ErrorBody, Reason};
 use thiserror::Error as ThisError;
 
 #[derive(Debug, ThisError)]
-pub enum Error {
+pub enum Error<E = Infallible> {
+    /// In scope: an error only this RPC returns.
+    #[error("{0}")]
+    Op(E),
+    /// In scope: an error any RPC can return.
+    #[error("{0}")]
+    Common(Common),
+    /// Floe's own typed error, but not one this RPC lists -- a reason
+    /// newer than this client, or a server bug.
+    #[error("unrecognized floe error: {0}")]
+    Unrecognized(ErrorBody),
+    /// Out of scope: a non-2xx HTTP response whose body isn't a floe
+    /// `ErrorBody` (a proxy or load balancer answered, say).
+    #[error("unexpected http {status} response: {}", snippet(body))]
+    UnexpectedHttp { status: u16, body: Vec<u8> },
+    /// Out of scope: a gRPC status with no floe `ErrorInfo` details.
+    #[cfg(feature = "grpc")]
+    #[error("unexpected grpc status: {0}")]
+    UnexpectedGrpc(tonic::Status),
+
     #[error("{0}")]
     Message(String),
+    /// A transport-level error with what was being done. Only ever wraps
+    /// an out-of-scope error, so its source carries no `Op`.
     #[error("{msg}: {source}")]
     Context { msg: String, source: Box<Error> },
-    /// A non-2xx HTTP response (either `http-*` scheme). `message` is the
-    /// server's `ErrorBody.error`, or the raw body if that didn't decode.
-    /// `Display` keeps the earlier `"http {code}: {message}"` text, so
-    /// callers still matching on the string keep working.
-    #[error("http {code}: {message}")]
-    Status { code: u16, message: String },
 
     // `reqwest`/`gloo-net` are only actually dependencies when a
     // `http-*` scheme feature turns them on (native) or unconditionally
@@ -41,17 +82,208 @@ pub enum Error {
 
     #[cfg(feature = "grpc")]
     #[error(transparent)]
-    Grpc(#[from] tonic::Status),
-    #[cfg(feature = "grpc")]
-    #[error(transparent)]
     GrpcTransport(#[from] tonic::transport::Error),
 }
 
-pub type Result<T> = std::result::Result<T, Error>;
+pub type Result<T, E = Infallible> = std::result::Result<T, Error<E>>;
 
-impl Error {
+/// At most 200 characters of a body, for `UnexpectedHttp`'s `Display`.
+fn snippet(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    match text.char_indices().nth(200) {
+        Some((i, _)) => format!("{}...", &text[..i]),
+        None => text.into_owned(),
+    }
+}
+
+/// In scope, any RPC.
+#[derive(Debug, Clone, PartialEq, Eq, ThisError)]
+pub enum Common {
+    /// The request was malformed. Fix it; retrying won't help.
+    #[error("{0}")]
+    InvalidArgument(String),
+    /// The server is still catching up. Retry later.
+    #[error("{0}")]
+    NotReady(String),
+    /// The RPC, or this shape of request, isn't supported.
+    #[error("{0}")]
+    Unimplemented(String),
+    /// The server's own failure.
+    #[error("{0}")]
+    Internal(String),
+}
+
+impl Common {
+    fn from_body(body: ErrorBody) -> std::result::Result<Self, ErrorBody> {
+        match body.reason {
+            Reason::InvalidArgument => Ok(Common::InvalidArgument(body.error)),
+            Reason::NotReady => Ok(Common::NotReady(body.error)),
+            Reason::Unimplemented => Ok(Common::Unimplemented(body.error)),
+            Reason::Internal => Ok(Common::Internal(body.error)),
+            _ => Err(body),
+        }
+    }
+}
+
+/// An RPC's own errors, decoded from floe's typed error.
+pub trait OpError: Sized {
+    /// `Ok` if `body`'s reason is one of this RPC's own (with the
+    /// details it requires), else `body` back unchanged.
+    fn from_body(body: ErrorBody) -> std::result::Result<Self, ErrorBody>;
+}
+
+impl OpError for Infallible {
+    fn from_body(body: ErrorBody) -> std::result::Result<Self, ErrorBody> {
+        Err(body)
+    }
+}
+
+/// Sorts floe's typed error into `Common`, `Op` or `Unrecognized`.
+/// Shared by every scheme's decoder.
+pub(crate) fn classify<E: OpError>(body: ErrorBody) -> Error<E> {
+    match Common::from_body(body) {
+        Ok(c) => Error::Common(c),
+        Err(body) => match E::from_body(body) {
+            Ok(op) => Error::Op(op),
+            Err(body) => Error::Unrecognized(body),
+        },
+    }
+}
+
+/// `SearchUtxos`'s own errors: all about its `since`.
+pub mod search_utxos {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq, Eq, ThisError)]
+    pub enum Error {
+        /// `since` predates the server's retained history. Resume from
+        /// `oldest_retained` or later (it's always a valid `since`), or
+        /// search again without `since`.
+        #[error("{message}")]
+        TooOld {
+            oldest_retained: ChainPoint,
+            message: String,
+        },
+        /// `since` is within retained history but no longer on chain.
+        /// Pick an earlier point, no older than `oldest_retained`.
+        #[error("{message}")]
+        RolledBack {
+            oldest_retained: ChainPoint,
+            message: String,
+        },
+        /// `since.hash` isn't on chain and no `since.slot` was given to
+        /// tell rolled back from too old.
+        #[error("{message}")]
+        Unknown { message: String },
+    }
+
+    impl OpError for Error {
+        fn from_body(body: ErrorBody) -> std::result::Result<Self, ErrorBody> {
+            match (&body.reason, body.oldest_retained) {
+                (Reason::SinceTooOld, Some(oldest_retained)) => Ok(Error::TooOld {
+                    oldest_retained,
+                    message: body.error,
+                }),
+                (Reason::SinceRolledBack, Some(oldest_retained)) => Ok(Error::RolledBack {
+                    oldest_retained,
+                    message: body.error,
+                }),
+                (Reason::SinceUnknown, _) => Ok(Error::Unknown {
+                    message: body.error,
+                }),
+                (_, oldest_retained) => Err(ErrorBody {
+                    oldest_retained,
+                    ..body
+                }),
+            }
+        }
+    }
+}
+
+/// `SubmitTx`'s own errors.
+pub mod submit_tx {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq, Eq, ThisError)]
+    pub enum Error {
+        /// The tx didn't decode, or the node rejected it. `reason` is the
+        /// node's own explanation, as text.
+        #[error("{reason}")]
+        Rejected { reason: String },
+        /// The node's submit API couldn't be reached. Retry later.
+        #[error("{message}")]
+        Unavailable { message: String },
+    }
+
+    impl OpError for Error {
+        fn from_body(body: ErrorBody) -> std::result::Result<Self, ErrorBody> {
+            match body.reason {
+                Reason::TxRejected => Ok(Error::Rejected { reason: body.error }),
+                Reason::SubmitUnavailable => Ok(Error::Unavailable {
+                    message: body.error,
+                }),
+                _ => Err(body),
+            }
+        }
+    }
+}
+
+impl<E> Error<E> {
     pub fn msg(s: impl Into<String>) -> Self {
         Self::Message(s.into())
+    }
+
+    /// This RPC's own error, if that's what this is.
+    pub fn op(&self) -> Option<&E> {
+        match self {
+            Error::Op(e) => Some(e),
+            _ => None,
+        }
+    }
+
+    /// The error any RPC can return, if that's what this is.
+    pub fn common(&self) -> Option<&Common> {
+        match self {
+            Error::Common(c) => Some(c),
+            Error::Context { source, .. } => source.common(),
+            _ => None,
+        }
+    }
+
+    /// Converts the `Op` payload, keeping every other variant -- e.g. to
+    /// bring two RPCs' errors under one type of the caller's.
+    pub fn map_op<F>(self, f: impl FnOnce(E) -> F) -> Error<F> {
+        match self {
+            Error::Op(e) => Error::Op(f(e)),
+            Error::Common(c) => Error::Common(c),
+            Error::Unrecognized(b) => Error::Unrecognized(b),
+            Error::UnexpectedHttp { status, body } => Error::UnexpectedHttp { status, body },
+            #[cfg(feature = "grpc")]
+            Error::UnexpectedGrpc(s) => Error::UnexpectedGrpc(s),
+            Error::Message(m) => Error::Message(m),
+            Error::Context { msg, source } => Error::Context { msg, source },
+            #[cfg(any(
+                target_arch = "wasm32",
+                all(
+                    not(target_arch = "wasm32"),
+                    any(feature = "http-json", feature = "http-cbor")
+                )
+            ))]
+            Error::Http(e) => Error::Http(e),
+            #[cfg(any(feature = "http-json", target_arch = "wasm32"))]
+            Error::Json(e) => Error::Json(e),
+            Error::CborDecode(e) => Error::CborDecode(e),
+            Error::CborEncode(e) => Error::CborEncode(e),
+            #[cfg(feature = "grpc")]
+            Error::GrpcTransport(e) => Error::GrpcTransport(e),
+        }
+    }
+}
+
+impl Error<Infallible> {
+    /// An error from an RPC with no `Op` errors, as any RPC's error type.
+    pub fn widen<E>(self) -> Error<E> {
+        self.map_op(|never| match never {})
     }
 }
 
@@ -78,5 +310,79 @@ impl<T, E: Into<Error>> Context<T> for std::result::Result<T, E> {
             msg: f(),
             source: Box::new(e.into()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body(reason: Reason, oldest_retained: Option<ChainPoint>) -> ErrorBody {
+        ErrorBody {
+            error: "msg".into(),
+            reason,
+            oldest_retained,
+        }
+    }
+
+    fn point() -> ChainPoint {
+        ChainPoint {
+            slot: 42,
+            hash: vec![7; 32],
+            height: 3,
+            timestamp: 0,
+        }
+    }
+
+    #[test]
+    fn common_reasons_are_common_for_every_rpc() {
+        let e: Error<search_utxos::Error> = classify(body(Reason::NotReady, None));
+        assert_eq!(e.common(), Some(&Common::NotReady("msg".into())));
+        let e: Error = classify(body(Reason::Internal, None));
+        assert!(matches!(e, Error::Common(Common::Internal(_))));
+    }
+
+    #[test]
+    fn an_rpcs_own_reasons_are_op() {
+        let e: Error<search_utxos::Error> = classify(body(Reason::SinceTooOld, Some(point())));
+        assert_eq!(
+            e.op(),
+            Some(&search_utxos::Error::TooOld {
+                oldest_retained: point(),
+                message: "msg".into()
+            })
+        );
+        let e: Error<submit_tx::Error> = classify(body(Reason::TxRejected, None));
+        assert!(matches!(e, Error::Op(submit_tx::Error::Rejected { .. })));
+    }
+
+    #[test]
+    fn another_rpcs_reasons_are_unrecognized() {
+        // `TxRejected` on a search, or a stale `since` on a submit.
+        let e: Error<search_utxos::Error> = classify(body(Reason::TxRejected, None));
+        assert!(matches!(e, Error::Unrecognized(_)));
+        let e: Error<submit_tx::Error> = classify(body(Reason::SinceUnknown, None));
+        assert!(matches!(e, Error::Unrecognized(_)));
+        let e: Error = classify(body(Reason::SinceUnknown, None));
+        assert!(matches!(e, Error::Unrecognized(_)));
+    }
+
+    #[test]
+    fn a_stale_reason_missing_its_horizon_is_unrecognized() {
+        let e: Error<search_utxos::Error> = classify(body(Reason::SinceTooOld, None));
+        assert!(matches!(e, Error::Unrecognized(b) if b.reason == Reason::SinceTooOld));
+    }
+
+    #[test]
+    fn a_reason_from_a_newer_server_is_unrecognized() {
+        let e: Error = classify(body(Reason::Unknown("from_the_future".into()), None));
+        assert!(matches!(e, Error::Unrecognized(_)));
+    }
+
+    #[test]
+    fn widen_keeps_the_variant() {
+        let e: Error = Error::Common(Common::NotReady("x".into()));
+        let wide: Error<submit_tx::Error> = e.widen();
+        assert!(matches!(wide, Error::Common(Common::NotReady(_))));
     }
 }

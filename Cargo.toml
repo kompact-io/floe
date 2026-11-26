@@ -27,7 +27,6 @@ description = "Minimal Cardano UTxO index (mini-index) and its clients"
 [workspace.dependencies]
 anyhow = "1"
 axum = "0.8"
-axum-extra = { version = "0.10", features = ["query"] }
 clap = { version = "4", features = ["derive", "env"] }
 hex = "0.4"
 futures-util = "0.3"

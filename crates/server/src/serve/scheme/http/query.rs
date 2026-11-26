@@ -43,9 +43,8 @@ use floe_dto_http::query as q;
 use floe_dto_http::submit as s;
 
 use crate::index::types::OutputRef;
-use crate::serve::ctx::{
-    AddressFilter, BlockPoint, Ctx, Cursor, NotReady, ResolvedDatum, Stale, StaleReason, Tx, Utxo,
-};
+use crate::serve::ctx::{AddressFilter, BlockPoint, Ctx, Cursor, ResolvedDatum, Tx, Utxo};
+use crate::serve::error::{Error, Reason};
 use crate::serve::submit::SubmitOutcome;
 
 /// Which wire formats `--http` was told to accept (`main.rs` has
@@ -149,6 +148,7 @@ fn build_router(state: Ctx, formats: HttpFormats) -> Router {
         .route(q::READ_DATA_PATH, post(data_handler))
         .route(q::READ_TX_PATH, post(tx_handler))
         .route(s::SUBMIT_TX_PATH, post(submit_handler))
+        .fallback(fallback_handler)
         .layer(cors_layer())
         .layer(Extension(formats))
         .with_state(state)
@@ -156,69 +156,63 @@ fn build_router(state: Ctx, formats: HttpFormats) -> Router {
 
 // --- error model -----------------------------------------------------
 //
-// Mirrors `grpc.rs`'s `tonic::Code` choices onto HTTP status:
-// invalid_argument -> 400, not_found -> 404, unavailable (DB
-// mid-catchup, or amaru's submit-api unreachable) -> 503, gone/
-// conflict (stale `since`) -> 410/409, else 500. An RPC gRPC doesn't
-// implement simply has no route -- a 404 from the router stands in
-// for `unimplemented`.
+// Every error response is built by `err_response`, from the
+// scheme-independent `serve::Error`: a status code for the category
+// and an `ErrorBody` (`floe_dto_http::error`) in the negotiated format
+// for the exact reason and its details. The codes mirror `grpc.rs`'s
+// `tonic::Code` choices.
 
-enum ApiError {
-    BadRequest(String),
-    NotFound(String),
-    Unavailable(String),
-    /// `since`/`Point` too old -- gone for good.
-    Gone(String),
-    /// `since`/`Point` rolled back -- retry at an earlier point.
-    Conflict(String),
-    Internal(String),
-}
-
-impl ApiError {
-    fn bad_request(msg: impl Into<String>) -> Self {
-        Self::BadRequest(msg.into())
-    }
-    fn not_found(msg: impl Into<String>) -> Self {
-        Self::NotFound(msg.into())
-    }
-    fn status(&self) -> StatusCode {
-        match self {
-            Self::BadRequest(_) => StatusCode::BAD_REQUEST,
-            Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
-            Self::Gone(_) => StatusCode::GONE,
-            Self::Conflict(_) => StatusCode::CONFLICT,
-            Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        }
-    }
-    fn message(self) -> String {
-        match self {
-            Self::BadRequest(m)
-            | Self::NotFound(m)
-            | Self::Unavailable(m)
-            | Self::Gone(m)
-            | Self::Conflict(m)
-            | Self::Internal(m) => m,
-        }
+/// The HTTP status for each reason.
+fn status_code(reason: Reason) -> StatusCode {
+    match reason {
+        Reason::InvalidArgument | Reason::TxRejected => StatusCode::BAD_REQUEST,
+        Reason::NotFound | Reason::Unimplemented => StatusCode::NOT_FOUND,
+        Reason::NotReady | Reason::SubmitUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+        Reason::SinceTooOld | Reason::SinceUnknown => StatusCode::GONE,
+        Reason::SinceRolledBack => StatusCode::CONFLICT,
+        Reason::Internal => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
-/// `NotReady` (still in catch-up) maps to 503, same as `grpc.rs`'s
-/// `UNAVAILABLE`. `Stale` (a `since`/`Point` no longer resolvable)
-/// maps to two distinguishable status codes -- `410 Gone` (too old)
-/// vs `409 Conflict` (rolled back, retry) -- so a consumer branches on
-/// the status code, not the body text. Everything else is 500.
-fn map_err(e: anyhow::Error) -> ApiError {
-    if let Some(&Stale(reason)) = e.downcast_ref::<Stale>() {
-        match reason {
-            StaleReason::TooOld { .. } | StaleReason::Unknown => ApiError::Gone(e.to_string()),
-            StaleReason::RolledBack { .. } => ApiError::Conflict(e.to_string()),
-        }
-    } else if e.downcast_ref::<NotReady>().is_some() {
-        ApiError::Unavailable(e.to_string())
-    } else {
-        ApiError::Internal(e.to_string())
+/// The wire spelling of each reason. An explicit match, so
+/// `floe_dto_http::Reason` stays the definition on this side;
+/// `reasons_match_the_dto_enum` checks the names agree with gRPC's.
+fn dto_reason(reason: Reason) -> floe_dto_http::Reason {
+    use floe_dto_http::Reason as R;
+    match reason {
+        Reason::InvalidArgument => R::InvalidArgument,
+        Reason::NotFound => R::NotFound,
+        Reason::NotReady => R::NotReady,
+        Reason::SinceTooOld => R::SinceTooOld,
+        Reason::SinceRolledBack => R::SinceRolledBack,
+        Reason::SinceUnknown => R::SinceUnknown,
+        Reason::TxRejected => R::TxRejected,
+        Reason::SubmitUnavailable => R::SubmitUnavailable,
+        Reason::Unimplemented => R::Unimplemented,
+        Reason::Internal => R::Internal,
     }
+}
+
+fn error_body(e: &Error) -> ErrorBody {
+    ErrorBody {
+        error: e.to_string(),
+        reason: dto_reason(e.reason()),
+        oldest_retained: e.oldest_retained().map(|p| chain_point_dto(Some(p))),
+    }
+}
+
+/// For `Ctx`'s `anyhow` results: `Stale`/`NotReady` keep their reason,
+/// anything else is `internal`.
+fn map_err(e: anyhow::Error) -> Error {
+    Error::from_anyhow(e)
+}
+
+fn invalid_argument(msg: impl Into<String>) -> Error {
+    Error::InvalidArgument(msg.into())
+}
+
+fn not_found(msg: impl Into<String>) -> Error {
+    Error::NotFound(msg.into())
 }
 
 // --- wire format rendering ------------------------------------------
@@ -242,9 +236,8 @@ where
     }
 }
 
-fn err_response(fmt: Format, e: ApiError) -> Response {
-    let status = e.status();
-    render(fmt, status, &ErrorBody { error: e.message() })
+fn err_response(fmt: Format, e: Error) -> Response {
+    render(fmt, status_code(e.reason()), &error_body(&e))
 }
 
 fn not_acceptable(msg: &'static str) -> Response {
@@ -255,17 +248,17 @@ fn not_acceptable(msg: &'static str) -> Response {
 /// other half of why a request DTO gets real binary CBOR rather than
 /// hex-in-text: the body is negotiated the same way the response is,
 /// not sniffed from `Content-Type`.
-fn parse_body<T>(fmt: Format, body: &[u8]) -> Result<T, ApiError>
+fn parse_body<T>(fmt: Format, body: &[u8]) -> Result<T, Error>
 where
     T: serde::de::DeserializeOwned + for<'de> minicbor::Decode<'de, ()>,
 {
     match fmt {
         #[cfg(feature = "http-json")]
         Format::Json => serde_json::from_slice(body)
-            .map_err(|e| ApiError::bad_request(format!("invalid JSON body: {e}"))),
+            .map_err(|e| invalid_argument(format!("invalid JSON body: {e}"))),
         #[cfg(feature = "http-cbor")]
         Format::Cbor => minicbor::decode(body)
-            .map_err(|e| ApiError::bad_request(format!("invalid CBOR body: {e}"))),
+            .map_err(|e| invalid_argument(format!("invalid CBOR body: {e}"))),
     }
 }
 
@@ -396,12 +389,12 @@ fn tx_dto(t: Tx, block: Option<BlockPoint>) -> Result<q::Tx> {
 fn address_filter(
     pay_hash: Option<[u8; 28]>,
     stake_hash: Option<[u8; 28]>,
-) -> Result<AddressFilter, ApiError> {
+) -> Result<AddressFilter, Error> {
     match (pay_hash, stake_hash) {
         (Some(p), Some(d)) => Ok(AddressFilter::PayAndStake(p, d)),
         (Some(p), None) => Ok(AddressFilter::PayOnly(p)),
         (None, Some(d)) => Ok(AddressFilter::StakeOnly(d)),
-        (None, None) => Err(ApiError::bad_request("need pay_hash and/or stake_hash")),
+        (None, None) => Err(invalid_argument("need pay_hash and/or stake_hash")),
     }
 }
 
@@ -424,7 +417,7 @@ async fn read_utxos_handler(
         Err(e) => return err_response(fmt, e),
     };
     if req.keys.is_empty() {
-        return err_response(fmt, ApiError::bad_request("need at least one key"));
+        return err_response(fmt, invalid_argument("need at least one key"));
     }
     match read_utxos(&st, &req.keys).await {
         Ok(page) => render(fmt, StatusCode::OK, &page),
@@ -432,7 +425,7 @@ async fn read_utxos_handler(
     }
 }
 
-async fn read_utxos(st: &Ctx, keys: &[q::TxoRef]) -> Result<q::ReadUtxosResponse, ApiError> {
+async fn read_utxos(st: &Ctx, keys: &[q::TxoRef]) -> Result<q::ReadUtxosResponse, Error> {
     let keys = keys
         .iter()
         .map(|k| OutputRef {
@@ -479,14 +472,14 @@ async fn search_utxos_handler(
 async fn search_utxos(
     st: &Ctx,
     req: q::SearchUtxosRequest,
-) -> Result<q::SearchUtxosResponse, ApiError> {
+) -> Result<q::SearchUtxosResponse, Error> {
     let filter = address_filter(req.pay_hash, req.stake_hash)?;
     let after = req
         .start_token
         .as_deref()
         .map(Cursor::parse)
         .transpose()
-        .map_err(|e| ApiError::bad_request(format!("start_token: {e}")))?;
+        .map_err(|e| invalid_argument(format!("start_token: {e}")))?;
     let (rows, last_ref, tip) = st
         .search_utxos(filter, req.since_slot, req.since_hash, after, req.max_items)
         .await
@@ -527,9 +520,9 @@ async fn data_handler(
     }
 }
 
-async fn read_data(st: &Ctx, hash: [u8; 32]) -> Result<q::ReadDataResponse, ApiError> {
+async fn read_data(st: &Ctx, hash: [u8; 32]) -> Result<q::ReadDataResponse, Error> {
     let (datum, tip) = st.read_data(hash).await.map_err(map_err)?;
-    let datum = datum.ok_or_else(|| ApiError::not_found("datum not found"))?;
+    let datum = datum.ok_or_else(|| not_found("datum not found"))?;
     Ok(q::ReadDataResponse {
         value: q::AnyChainDatum {
             native_bytes: datum.cbor,
@@ -562,9 +555,9 @@ async fn tx_handler(
     }
 }
 
-async fn read_tx(st: &Ctx, hash: [u8; 32]) -> Result<q::ReadTxResponse, ApiError> {
+async fn read_tx(st: &Ctx, hash: [u8; 32]) -> Result<q::ReadTxResponse, Error> {
     let (tx, tip) = st.read_tx(hash).await.map_err(map_err)?;
-    let (tx, block) = tx.ok_or_else(|| ApiError::not_found("tx not found"))?;
+    let (tx, block) = tx.ok_or_else(|| not_found("tx not found"))?;
     let tx = tx_dto(tx, block).map_err(map_err)?;
     Ok(q::ReadTxResponse {
         tx,
@@ -591,10 +584,118 @@ async fn submit_handler(
     }
 }
 
-async fn submit_tx(st: &Ctx, raw: &[u8]) -> Result<s::SubmitTxResponse, ApiError> {
+async fn submit_tx(st: &Ctx, raw: &[u8]) -> Result<s::SubmitTxResponse, Error> {
     match st.submit(raw).await {
         SubmitOutcome::Accepted { tx_hash } => Ok(s::SubmitTxResponse { r#ref: tx_hash }),
-        SubmitOutcome::Rejected { reason } => Err(ApiError::bad_request(reason)),
-        SubmitOutcome::Unavailable { reason } => Err(ApiError::Unavailable(reason)),
+        SubmitOutcome::Rejected { reason } => Err(Error::TxRejected(reason)),
+        SubmitOutcome::Unavailable { reason } => Err(Error::SubmitUnavailable(reason)),
+    }
+}
+
+// --- anything else -------------------------------------------------------
+
+/// A path (or method) with no route answers with a typed `unimplemented`
+/// error, like gRPC's `UNIMPLEMENTED`, instead of the router's bare
+/// 404. A client then never mistakes a missing route for a `not_found`
+/// lookup.
+async fn fallback_handler(
+    Extension(formats): Extension<HttpFormats>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> Response {
+    let fmt = match negotiate(&headers, formats) {
+        Ok(fmt) => fmt,
+        Err(msg) => return not_acceptable(msg),
+    };
+    err_response(
+        fmt,
+        Error::Unimplemented(format!("no such endpoint: {}", uri.path())),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use axum::body::{Body, to_bytes};
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    use crate::health::Health;
+    use crate::metrics::Metrics;
+
+    #[test]
+    fn reasons_match_the_dto_enum() {
+        for r in Reason::ALL {
+            assert_eq!(dto_reason(r).as_str(), r.name().to_ascii_lowercase());
+        }
+    }
+
+    async fn body_of(resp: Response) -> (StatusCode, Vec<u8>) {
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (status, bytes.to_vec())
+    }
+
+    #[cfg(feature = "http-json")]
+    #[tokio::test]
+    async fn every_error_renders_a_typed_json_body() {
+        for e in crate::serve::error::tests::samples() {
+            let reason = e.reason();
+            let point = e.oldest_retained();
+            let message = e.to_string();
+            let (status, bytes) = body_of(err_response(Format::Json, e)).await;
+
+            assert_eq!(status, status_code(reason));
+            let body: ErrorBody = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body.error, message);
+            assert_eq!(body.reason, dto_reason(reason));
+            assert_eq!(body.oldest_retained.map(|p| p.slot), point.map(|p| p.slot));
+        }
+    }
+
+    #[cfg(feature = "http-cbor")]
+    #[tokio::test]
+    async fn every_error_renders_a_typed_cbor_body() {
+        for e in crate::serve::error::tests::samples() {
+            let reason = e.reason();
+            let (status, bytes) = body_of(err_response(Format::Cbor, e)).await;
+            assert_eq!(status, status_code(reason));
+            let body: ErrorBody = minicbor::decode(&bytes).unwrap();
+            assert_eq!(body.reason, dto_reason(reason));
+        }
+    }
+
+    #[cfg(feature = "http-json")]
+    #[tokio::test]
+    async fn an_unknown_route_is_a_typed_unimplemented_not_a_bare_404() {
+        let ctx = Ctx {
+            db_path: Arc::from(""),
+            max_page_size: 1000,
+            amaru_submit_api: "127.0.0.1:1".to_string(),
+            health: Arc::new(Health::default()),
+            requests: Arc::new(Metrics::default()),
+        };
+        let router = build_router(
+            ctx,
+            HttpFormats {
+                json: true,
+                cbor: true,
+            },
+        );
+        let resp = router
+            .oneshot(
+                Request::post("/query/no-such-thing")
+                    .header(header::ACCEPT, "application/json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, bytes) = body_of(resp).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let body: ErrorBody = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body.reason, floe_dto_http::Reason::Unimplemented);
     }
 }

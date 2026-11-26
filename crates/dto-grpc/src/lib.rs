@@ -12,3 +12,10 @@
 //! themselves in `proto/floe/v1/*.proto`, not in a separate doc.
 
 pub mod floe;
+pub mod google;
+
+// Re-exported so users packing and unpacking `google.rpc.Status`
+// details (`floe::v1::error`) use the same versions this crate was
+// generated against.
+pub use prost;
+pub use prost_types;

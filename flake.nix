@@ -90,6 +90,21 @@
           cp -r ${./web/demo}/. "$out/"
           cp -r ${floe-client-wasm}/. "$out/pkg/"
         '';
+
+        # Shared by both dev shells; only the toolchain differs.
+        devShellArgs = {
+          checks = self.checks.${system};
+          packages = [ pkgs.rust-analyzer pkgs.sqlite  pkgs.wasm-bindgen-cli ];
+          # jemalloc's bundled `configure` probes compile at -O0 (debug
+          # profile) under `-Werror`; glibc's features.h treats
+          # _FORTIFY_SOURCE at -O0 as a hard warning, which then aborts
+          # every configure check (first symptom: "cannot determine
+          # return type of strerror_r"). Nix's cc-wrapper injects
+          # _FORTIFY_SOURCE unconditionally via NIX_HARDENING_ENABLE, so
+          # disable just that flag here -- `nix build`'s release profile
+          # compiles at -O3 and never hits this, so it's left alone.
+          hardeningDisable = [ "fortify" "fortify3" ];
+        };
       in
       {
         packages = {
@@ -109,19 +124,13 @@
           inherit floe-client-wasm;
         };
 
-        devShells.default = native.craneLib.devShell {
-          checks = self.checks.${system};
-          packages = [ pkgs.rust-analyzer pkgs.sqlite  pkgs.wasm-bindgen-cli ];
-          # jemalloc's bundled `configure` probes compile at -O0 (debug
-          # profile) under `-Werror`; glibc's features.h treats
-          # _FORTIFY_SOURCE at -O0 as a hard warning, which then aborts
-          # every configure check (first symptom: "cannot determine
-          # return type of strerror_r"). Nix's cc-wrapper injects
-          # _FORTIFY_SOURCE unconditionally via NIX_HARDENING_ENABLE, so
-          # disable just that flag here -- `nix build`'s release profile
-          # compiles at -O3 and never hits this, so it's left alone.
-          hardeningDisable = [ "fortify" "fortify3" ];
-        };
+        devShells.default = native.craneLib.devShell devShellArgs;
+
+        # `nix develop .#wasm`: the same shell on the wasm-capable
+        # toolchain (native plus wasm32's rust-std, as `floe-client-wasm`
+        # builds with), so `cargo check --target wasm32-unknown-unknown`
+        # works. Native builds in it are unaffected.
+        devShells.wasm = wasmCraneLib.devShell devShellArgs;
       }))
     // {
       lib.mkArgs = (import ./nix/lib.nix { inherit (nixpkgs) lib; }).mkArgs;

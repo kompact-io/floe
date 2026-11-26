@@ -17,9 +17,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         proto_root.join("floe/v1/query.proto"),
         proto_root.join("floe/v1/submit.proto"),
         proto_root.join("floe/v1/health.proto"),
+        proto_root.join("floe/v1/error.proto"),
+        proto_root.join("google/rpc/status.proto"),
+        proto_root.join("google/rpc/error_details.proto"),
     ];
 
     let fds = protox::compile(&files, [proto_root])?;
+
+    // Type names give every message a `prost::Name` impl, which
+    // `prost_types::Any::{from_msg,to_msg}` need to pack and unpack
+    // error details (`floe.v1.error`, `google.rpc`). The domain makes
+    // the type URLs the conventional `type.googleapis.com/<full name>`
+    // that other gRPC stacks expect in `google.rpc.Status.details`.
+    let mut config = tonic_prost_build::Config::new();
+    config.enable_type_names();
+    config.type_name_domain(["."], "type.googleapis.com");
 
     tonic_prost_build::configure()
         .build_server(true)
@@ -29,7 +41,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // doesn't balloon to fit a variant every other caller pays for
         // but rarely uses (clippy::large_enum_variant).
         .boxed(".floe.v1.cardano.GovernanceAction.governance_action.parameter_change_action")
-        .compile_fds(fds)?;
+        .compile_fds_with_config(fds, config)?;
 
     for file in &files {
         println!("cargo:rerun-if-changed={}", file.display());

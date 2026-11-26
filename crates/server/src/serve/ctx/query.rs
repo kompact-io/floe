@@ -486,6 +486,7 @@ pub fn by_credentials(
 /// genesis/era data floe doesn't have (`ReadGenesis`/`ReadEraSummary`
 /// are both "not supported"), so it isn't this type's job to pretend
 /// otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockPoint {
     pub slot: u64,
     pub hash: [u8; 32],
@@ -539,12 +540,24 @@ pub enum StaleReason {
     /// doesn't match what's there (or isn't there at all) -- this
     /// *is* a reorg: the server has data covering that slot and this
     /// hash isn't part of it. Carries the retention horizon this was
-    /// judged against, for context.
-    RolledBack { oldest_retained_slot: u64 },
+    /// judged against, so a caller can pick a new point inside it.
+    RolledBack { oldest_retained: BlockPoint },
     /// `slot` predates the oldest slot the server still retains --
     /// genuinely out of history, gone regardless of whether it was
     /// ever canonical. Carries that horizon.
-    TooOld { oldest_retained_slot: u64 },
+    TooOld { oldest_retained: BlockPoint },
+}
+
+/// The oldest block still in `block` -- the retention horizon a
+/// `since` is judged against (`check_point`). `slot` is the primary
+/// key, so this is one index seek. `None` only when `block` is empty.
+pub fn oldest_retained_point(conn: &Connection) -> Result<Option<BlockPoint>> {
+    let mut stmt = conn.prepare("SELECT slot, hash, block_no FROM block ORDER BY slot LIMIT 1")?;
+    let mut rows = stmt.query([])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(row_to_block_point(row)?)),
+        None => Ok(None),
+    }
 }
 
 /// Wraps a stale `since`/`Point` as an error, for `?`-propagation out
@@ -559,17 +572,15 @@ impl std::fmt::Display for Stale {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.0 {
             StaleReason::Unknown => write!(f, "since is stale: hash not found"),
-            StaleReason::RolledBack {
-                oldest_retained_slot,
-            } => write!(
+            StaleReason::RolledBack { oldest_retained } => write!(
                 f,
-                "since is stale: rolled back (oldest retained slot {oldest_retained_slot})"
+                "since is stale: rolled back (oldest retained slot {})",
+                oldest_retained.slot
             ),
-            StaleReason::TooOld {
-                oldest_retained_slot,
-            } => write!(
+            StaleReason::TooOld { oldest_retained } => write!(
                 f,
-                "since is stale: too old (oldest retained slot {oldest_retained_slot})"
+                "since is stale: too old (oldest retained slot {})",
+                oldest_retained.slot
             ),
         }
     }
@@ -631,21 +642,19 @@ pub fn check_point(
     let Some(claimed_slot) = slot else {
         return Ok(PointCheck::Stale(StaleReason::Unknown));
     };
-    let oldest_retained_slot: Option<u64> =
-        conn.query_row("SELECT MIN(slot) FROM block", [], |row| row.get(0))?;
-    let Some(oldest) = oldest_retained_slot else {
+    let Some(oldest) = oldest_retained_point(conn)? else {
         // No blocks at all yet -- degenerate (a fresh, empty DB that
         // somehow already passed `require_running`); nothing to
         // classify against.
         return Ok(PointCheck::Stale(StaleReason::Unknown));
     };
-    Ok(PointCheck::Stale(if claimed_slot < oldest {
+    Ok(PointCheck::Stale(if claimed_slot < oldest.slot {
         StaleReason::TooOld {
-            oldest_retained_slot: oldest,
+            oldest_retained: oldest,
         }
     } else {
         StaleReason::RolledBack {
-            oldest_retained_slot: oldest,
+            oldest_retained: oldest,
         }
     }))
 }

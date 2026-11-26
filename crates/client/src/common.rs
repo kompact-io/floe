@@ -83,7 +83,7 @@ pub trait Backend {
     async fn search_utxos(
         &mut self,
         req: floe_dto_http::query::SearchUtxosRequest,
-    ) -> crate::Result<floe_dto_http::query::SearchUtxosResponse>;
+    ) -> crate::Result<floe_dto_http::query::SearchUtxosResponse, crate::search_utxos::Error>;
 
     /// `None` on a 404/`NotFound` -- absent, not a wiring failure.
     async fn read_data(
@@ -100,7 +100,7 @@ pub trait Backend {
     async fn submit_tx(
         &mut self,
         raw: Vec<u8>,
-    ) -> crate::Result<floe_dto_http::submit::SubmitTxResponse>;
+    ) -> crate::Result<floe_dto_http::submit::SubmitTxResponse, crate::submit_tx::Error>;
 
     /// Not every deployment exposes this over every scheme (an
     /// `http-json`/`http-cbor` client only sees it if the query

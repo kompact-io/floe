@@ -28,7 +28,6 @@ amaru-kernel = { workspace = true }
 amaru-ouroboros-traits = { workspace = true }
 anyhow = { workspace = true }
 axum = { workspace = true }
-axum-extra = { workspace = true , optional = true } # FIXME : Required?
 clap = { workspace = true }
 floe-dto-grpc = { workspace = true, optional = true }
 floe-dto-http = { workspace = true, features = ["json", "cbor", "metrics"] }

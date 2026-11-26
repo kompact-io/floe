@@ -1,10 +1,11 @@
 //! JSON scheme: `Accept`/`Content-Type: application/json` over
 //! `common::Client`. `wasm::WasmClient` wraps this directly.
 
-use crate::Result;
+use crate::error::{Error, OpError, Result};
+use crate::{search_utxos, submit_tx};
 
 use super::common;
-use super::json_wire::decode;
+use super::json_wire::{decode, decode_opt};
 use crate::common::Backend;
 use floe_dto_http::health::{HEALTH_PATH, HealthResponse, METRICS_PATH, MetricsResponse};
 use floe_dto_http::query::{
@@ -40,14 +41,9 @@ impl Client {
         decode(status, &body)
     }
 
-    async fn request<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
-        &self,
-        path: &str,
-        req: &Req,
-    ) -> Result<Resp> {
+    async fn post<Req: serde::Serialize>(&self, path: &str, req: &Req) -> Result<(u16, Vec<u8>)> {
         let body = serde_json::to_vec(req)?;
-        let (status, body) = self
-            .http
+        self.http
             .post(
                 &self.base,
                 path,
@@ -55,31 +51,26 @@ impl Client {
                 "application/json",
                 "application/json",
             )
-            .await?;
+            .await
+    }
+
+    async fn request<Req: serde::Serialize, Resp: serde::de::DeserializeOwned, E: OpError>(
+        &self,
+        path: &str,
+        req: &Req,
+    ) -> Result<Resp, E> {
+        let (status, body) = self.post(path, req).await.map_err(Error::widen)?;
         decode(status, &body)
     }
 
-    /// 404 -> `Ok(None)`, for `read_tx`/`read_data`.
+    /// floe's `not_found` -> `Ok(None)`, for `read_tx`/`read_data`.
     async fn request_opt<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
         &self,
         path: &str,
         req: &Req,
     ) -> Result<Option<Resp>> {
-        let body = serde_json::to_vec(req)?;
-        let (status, body) = self
-            .http
-            .post(
-                &self.base,
-                path,
-                &body,
-                "application/json",
-                "application/json",
-            )
-            .await?;
-        if status == 404 {
-            return Ok(None);
-        }
-        decode(status, &body).map(Some)
+        let (status, body) = self.post(path, req).await?;
+        decode_opt(status, &body)
     }
 }
 
@@ -89,7 +80,10 @@ impl Backend for Client {
             .await
     }
 
-    async fn search_utxos(&mut self, req: SearchUtxosRequest) -> Result<SearchUtxosResponse> {
+    async fn search_utxos(
+        &mut self,
+        req: SearchUtxosRequest,
+    ) -> Result<SearchUtxosResponse, search_utxos::Error> {
         self.request(floe_dto_http::query::SEARCH_UTXOS_PATH, &req)
             .await
     }
@@ -104,7 +98,7 @@ impl Backend for Client {
             .await
     }
 
-    async fn submit_tx(&mut self, raw: Vec<u8>) -> Result<SubmitTxResponse> {
+    async fn submit_tx(&mut self, raw: Vec<u8>) -> Result<SubmitTxResponse, submit_tx::Error> {
         let (status, body) = self
             .http
             .post(
@@ -114,7 +108,8 @@ impl Backend for Client {
                 "application/cbor",
                 "application/json",
             )
-            .await?;
+            .await
+            .map_err(Error::widen)?;
         decode(status, &body)
     }
 

@@ -37,11 +37,18 @@ use floe_dto_grpc::floe::v1::query as q;
 use floe_dto_grpc::floe::v1::submit::submit_service_server::SubmitServiceServer;
 use q::query_service_server::{QueryService, QueryServiceServer};
 
+use floe_dto_grpc::floe::v1::error as fe;
+use floe_dto_grpc::google::rpc::{ErrorInfo, Status as RpcStatus};
+use floe_dto_grpc::prost::Message;
+use floe_dto_grpc::prost_types::Any;
+use tonic::Code;
+use tonic::codegen::Bytes;
+
 use crate::index::types::OutputRef;
 use crate::serve::ctx::{
-    AddressFilter, BlockPoint, Ctx, Cursor, NotReady, ResolvedDatum, ResolvedScript, Stale,
-    StaleReason, Tx, Utxo,
+    AddressFilter, BlockPoint, Ctx, Cursor, ResolvedDatum, ResolvedScript, Tx, Utxo,
 };
+use crate::serve::error::{Error, Reason};
 
 /// `SubmitService` is always mounted alongside `QueryService` -- a
 /// `SubmitTx` call fails with `Status::unavailable` if amaru's
@@ -62,26 +69,91 @@ pub async fn serve(addr: &str, ctx: Ctx) -> Result<()> {
     Ok(())
 }
 
-/// `NotReady` (still in catch-up) maps to `UNAVAILABLE`, same as
-/// http's 503. `Stale` (a `since`/`Point` no longer resolvable)
-/// maps to two distinguishable codes -- `OUT_OF_RANGE` (too old, gone
-/// for good) vs `ABORTED` (rolled back, retry at an earlier point) --
-/// so a consumer branches on `.code()`, not the message text. Every
-/// other failure is this server's own invariant or a DB error,
-/// `INTERNAL`.
-fn map_err(e: anyhow::Error) -> Status {
-    if let Some(&Stale(reason)) = e.downcast_ref::<Stale>() {
-        match reason {
-            StaleReason::TooOld { .. } | StaleReason::Unknown => {
-                Status::out_of_range(e.to_string())
-            }
-            StaleReason::RolledBack { .. } => Status::aborted(e.to_string()),
-        }
-    } else if e.downcast_ref::<NotReady>().is_some() {
-        Status::unavailable(e.to_string())
-    } else {
-        Status::internal(e.to_string())
+// --- error rendering ---------------------------------------------------
+//
+// Every `Status` this service returns is built by `status`, from the
+// scheme-independent `serve::Error`, so each carries floe's typed
+// details: a `google.rpc.Status` in `grpc-status-details-bin` whose
+// `details` hold a `google.rpc.ErrorInfo` (`domain = fe::DOMAIN`,
+// `reason` a `fe::Reason` name) and, for the stale reasons, an
+// `fe::Stale`. See `proto/floe/v1/error.proto`.
+
+/// The gRPC code for each reason -- the category a client that ignores
+/// details still sees.
+fn code(reason: Reason) -> Code {
+    match reason {
+        Reason::InvalidArgument | Reason::TxRejected => Code::InvalidArgument,
+        Reason::NotFound => Code::NotFound,
+        Reason::NotReady | Reason::SubmitUnavailable => Code::Unavailable,
+        Reason::SinceTooOld | Reason::SinceUnknown => Code::OutOfRange,
+        Reason::SinceRolledBack => Code::Aborted,
+        Reason::Unimplemented => Code::Unimplemented,
+        Reason::Internal => Code::Internal,
     }
+}
+
+/// The proto spelling of each reason. Kept as an explicit match, not
+/// derived from `Reason::name`, so the proto enum stays the definition
+/// on this side; `reasons_match_the_proto_enum` checks the names agree.
+fn proto_reason(reason: Reason) -> fe::Reason {
+    match reason {
+        Reason::InvalidArgument => fe::Reason::InvalidArgument,
+        Reason::NotFound => fe::Reason::NotFound,
+        Reason::NotReady => fe::Reason::NotReady,
+        Reason::SinceTooOld => fe::Reason::SinceTooOld,
+        Reason::SinceRolledBack => fe::Reason::SinceRolledBack,
+        Reason::SinceUnknown => fe::Reason::SinceUnknown,
+        Reason::TxRejected => fe::Reason::TxRejected,
+        Reason::SubmitUnavailable => fe::Reason::SubmitUnavailable,
+        Reason::Unimplemented => fe::Reason::Unimplemented,
+        Reason::Internal => fe::Reason::Internal,
+    }
+}
+
+pub(crate) fn status(e: Error) -> Status {
+    let reason = e.reason();
+    let code = code(reason);
+    let message = e.to_string();
+    let info = ErrorInfo {
+        reason: proto_reason(reason).as_str_name().to_string(),
+        domain: fe::DOMAIN.to_string(),
+        metadata: Default::default(),
+    };
+    let mut details = vec![Any::from_msg(&info).expect("ErrorInfo always encodes")];
+    if let Some(p) = e.oldest_retained() {
+        let stale = fe::Stale {
+            oldest_retained: Some(chain_point(Some(p))),
+        };
+        details.push(Any::from_msg(&stale).expect("Stale always encodes"));
+    }
+    let rpc = RpcStatus {
+        code: code as i32,
+        message: message.clone(),
+        details,
+    };
+    Status::with_details(code, message, Bytes::from(rpc.encode_to_vec()))
+}
+
+/// For `Ctx`'s `anyhow` results: `Stale`/`NotReady` keep their reason,
+/// anything else is `INTERNAL`.
+fn map_err(e: anyhow::Error) -> Status {
+    status(Error::from_anyhow(e))
+}
+
+pub(crate) fn invalid_argument(msg: impl Into<String>) -> Status {
+    status(Error::InvalidArgument(msg.into()))
+}
+
+pub(crate) fn unimplemented(msg: impl Into<String>) -> Status {
+    status(Error::Unimplemented(msg.into()))
+}
+
+fn not_found(msg: impl Into<String>) -> Status {
+    status(Error::NotFound(msg.into()))
+}
+
+fn internal(msg: impl Into<String>) -> Status {
+    status(Error::Internal(msg.into()))
 }
 
 fn txo_ref_to_output_ref(r: &q::TxoRef) -> Result<OutputRef, Status> {
@@ -89,11 +161,11 @@ fn txo_ref_to_output_ref(r: &q::TxoRef) -> Result<OutputRef, Status> {
         .hash
         .clone()
         .try_into()
-        .map_err(|_| Status::invalid_argument("TxoRef.hash must be 32 bytes"))?;
+        .map_err(|_| invalid_argument("TxoRef.hash must be 32 bytes"))?;
     let ix: u16 = r
         .index
         .try_into()
-        .map_err(|_| Status::invalid_argument("TxoRef.index out of range"))?;
+        .map_err(|_| invalid_argument("TxoRef.index out of range"))?;
     Ok(OutputRef { tx_hash, ix })
 }
 
@@ -376,7 +448,7 @@ fn any_chain_tx(t: Tx, block_ref: Option<BlockPoint>) -> Result<q::AnyChainTx> {
 
 fn hash28(b: Vec<u8>, name: &str) -> Result<[u8; 28], Status> {
     b.try_into()
-        .map_err(|_| Status::invalid_argument(format!("{name} must be 28 bytes")))
+        .map_err(|_| invalid_argument(format!("{name} must be 28 bytes")))
 }
 
 /// Used by `SearchUtxos` via `parse_predicate`, below.
@@ -385,7 +457,7 @@ fn address_filter_from_pattern(
     rpc: &str,
 ) -> Result<AddressFilter, Status> {
     if address.exact_address.is_some() {
-        return Err(Status::unimplemented(format!(
+        return Err(unimplemented(format!(
             "{rpc} by exact_address is not supported -- utxo stores no raw address bytes (plan-rpc.md)"
         )));
     }
@@ -396,7 +468,7 @@ fn address_filter_from_pattern(
         )),
         (Some(p), None) => Ok(AddressFilter::PayOnly(hash28(p, "payment_part")?)),
         (None, Some(d)) => Ok(AddressFilter::StakeOnly(hash28(d, "delegation_part")?)),
-        (None, None) => Err(Status::invalid_argument(
+        (None, None) => Err(invalid_argument(
             "address pattern needs at least one of payment_part/delegation_part",
         )),
     }
@@ -404,27 +476,27 @@ fn address_filter_from_pattern(
 
 fn parse_predicate(predicate: Option<q::UtxoPredicate>) -> Result<AddressFilter, Status> {
     let predicate =
-        predicate.ok_or_else(|| Status::invalid_argument("SearchUtxos requires a predicate"))?;
+        predicate.ok_or_else(|| invalid_argument("SearchUtxos requires a predicate"))?;
     if !predicate.not.is_empty() || !predicate.all_of.is_empty() || !predicate.any_of.is_empty() {
-        return Err(Status::unimplemented(
+        return Err(unimplemented(
             "SearchUtxos only supports a single address-pattern predicate; \
              not/all_of/any_of composition is not supported",
         ));
     }
     let m = predicate
         .r#match
-        .ok_or_else(|| Status::invalid_argument("predicate.match is required"))?;
+        .ok_or_else(|| invalid_argument("predicate.match is required"))?;
     let pattern = match m.utxo_pattern {
         Some(q::any_utxo_pattern::UtxoPattern::Cardano(p)) => p,
-        None => return Err(Status::invalid_argument("predicate.match is empty")),
+        None => return Err(invalid_argument("predicate.match is empty")),
     };
     if pattern.asset.is_some() {
-        return Err(Status::unimplemented(
+        return Err(unimplemented(
             "SearchUtxos by asset pattern is not supported -- assets are out of scope (plan-rpc.md)",
         ));
     }
     let address = pattern.address.ok_or_else(|| {
-        Status::unimplemented(
+        unimplemented(
             "SearchUtxos requires an address pattern; no other match kind is supported",
         )
     })?;
@@ -448,7 +520,7 @@ impl QueryService for Ctx {
             .into_iter()
             .map(any_utxo_data)
             .collect::<Result<Vec<_>>>()
-            .map_err(|e| Status::internal(e.to_string()))?;
+            .map_err(|e| internal(e.to_string()))?;
         Ok(Response::new(q::ReadUtxosResponse {
             items,
             ledger_tip: Some(chain_point(tip)),
@@ -468,7 +540,7 @@ impl QueryService for Ctx {
                     .hash
                     .map(|h| -> Result<[u8; 32], Status> {
                         h.try_into()
-                            .map_err(|_| Status::invalid_argument("since.hash must be 32 bytes"))
+                            .map_err(|_| invalid_argument("since.hash must be 32 bytes"))
                     })
                     .transpose()?;
                 (p.slot, hash)
@@ -479,7 +551,7 @@ impl QueryService for Ctx {
             .as_deref()
             .map(Cursor::parse)
             .transpose()
-            .map_err(|e| Status::invalid_argument(format!("start_token: {e}")))?;
+            .map_err(|e| invalid_argument(format!("start_token: {e}")))?;
         let (rows, last_ref, tip) = self
             .search_utxos(filter, since_slot, since_hash, after, req.max_items)
             .await
@@ -488,7 +560,7 @@ impl QueryService for Ctx {
             .into_iter()
             .map(any_utxo_data)
             .collect::<Result<Vec<_>>>()
-            .map_err(|e| Status::internal(e.to_string()))?;
+            .map_err(|e| internal(e.to_string()))?;
         Ok(Response::new(q::SearchUtxosResponse {
             items,
             ledger_tip: Some(chain_point(tip)),
@@ -500,7 +572,7 @@ impl QueryService for Ctx {
         &self,
         _request: Request<q::ReadParamsRequest>,
     ) -> Result<Response<q::ReadParamsResponse>, Status> {
-        Err(Status::unimplemented(
+        Err(unimplemented(
             "ReadParams is not supported (deferred, see plan-rpc.md)",
         ))
     }
@@ -513,9 +585,9 @@ impl QueryService for Ctx {
         let hash: [u8; 32] = req
             .key
             .try_into()
-            .map_err(|_| Status::invalid_argument("key must be 32 bytes"))?;
+            .map_err(|_| invalid_argument("key must be 32 bytes"))?;
         let (datum, tip) = self.read_data(hash).await.map_err(map_err)?;
-        let datum = datum.ok_or_else(|| Status::not_found("datum not found"))?;
+        let datum = datum.ok_or_else(|| not_found("datum not found"))?;
         Ok(Response::new(q::ReadDataResponse {
             value: Some(q::AnyChainDatum {
                 native_bytes: datum.cbor,
@@ -536,10 +608,10 @@ impl QueryService for Ctx {
         let hash: crate::index::types::TxHash = req
             .hash
             .try_into()
-            .map_err(|_| Status::invalid_argument("hash must be 32 bytes"))?;
+            .map_err(|_| invalid_argument("hash must be 32 bytes"))?;
         let (tx, tip) = self.read_tx(hash).await.map_err(map_err)?;
-        let (tx, block_ref) = tx.ok_or_else(|| Status::not_found("tx not found"))?;
-        let tx = any_chain_tx(tx, block_ref).map_err(|e| Status::internal(e.to_string()))?;
+        let (tx, block_ref) = tx.ok_or_else(|| not_found("tx not found"))?;
+        let tx = any_chain_tx(tx, block_ref).map_err(|e| internal(e.to_string()))?;
         Ok(Response::new(q::ReadTxResponse {
             tx: Some(tx),
             ledger_tip: Some(chain_point(tip)),
@@ -550,7 +622,7 @@ impl QueryService for Ctx {
         &self,
         _request: Request<q::ReadGenesisRequest>,
     ) -> Result<Response<q::ReadGenesisResponse>, Status> {
-        Err(Status::unimplemented(
+        Err(unimplemented(
             "ReadGenesis is not supported (deferred, see plan-rpc.md)",
         ))
     }
@@ -559,7 +631,7 @@ impl QueryService for Ctx {
         &self,
         _request: Request<q::ReadEraSummaryRequest>,
     ) -> Result<Response<q::ReadEraSummaryResponse>, Status> {
-        Err(Status::unimplemented(
+        Err(unimplemented(
             "ReadEraSummary is not supported (deferred, see plan-rpc.md)",
         ))
     }
@@ -568,7 +640,7 @@ impl QueryService for Ctx {
         &self,
         _request: Request<q::ReadStateRequest>,
     ) -> Result<Response<q::ReadStateResponse>, Status> {
-        Err(Status::unimplemented(
+        Err(unimplemented(
             "ReadState is not supported (deferred, see plan-rpc.md)",
         ))
     }
@@ -834,6 +906,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unavailable);
+        assert_eq!(floe_reason(&err), "NOT_READY");
     }
 
     #[tokio::test]
@@ -1037,5 +1110,66 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    // --- error rendering ---------------------------------------------
+
+    /// The `ErrorInfo.reason` a status carries, as a client would read it
+    /// off the wire -- empty if there's no floe `ErrorInfo`.
+    fn floe_reason(s: &Status) -> String {
+        let rpc = RpcStatus::decode(s.details()).unwrap_or_default();
+        rpc.details
+            .iter()
+            .filter_map(|a| a.to_msg::<ErrorInfo>().ok())
+            .find(|i| i.domain == fe::DOMAIN)
+            .map(|i| i.reason)
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn reasons_match_the_proto_enum() {
+        for r in Reason::ALL {
+            assert_eq!(proto_reason(r).as_str_name(), r.name());
+        }
+    }
+
+    #[test]
+    fn every_error_carries_its_reason_and_details() {
+        for e in crate::serve::error::tests::samples() {
+            let reason = e.reason();
+            let point = e.oldest_retained();
+            let message = e.to_string();
+            let s = status(e);
+
+            assert_eq!(s.code(), code(reason));
+            assert_eq!(s.message(), message);
+            let rpc = RpcStatus::decode(s.details()).unwrap();
+            assert_eq!(rpc.code, s.code() as i32);
+            assert_eq!(rpc.message, message);
+            assert_eq!(floe_reason(&s), reason.name());
+
+            let stale = rpc
+                .details
+                .iter()
+                .find_map(|a| a.to_msg::<fe::Stale>().ok());
+            match point {
+                Some(p) => {
+                    let got = stale.and_then(|s| s.oldest_retained).unwrap();
+                    assert_eq!(got.slot, p.slot);
+                    assert_eq!(got.hash, p.hash.to_vec());
+                }
+                None => assert!(stale.is_none(), "{reason:?} should carry no Stale"),
+            }
+        }
+    }
+
+    #[test]
+    fn details_use_conventional_type_urls() {
+        let s = status(Error::NotReady);
+        let rpc = RpcStatus::decode(s.details()).unwrap();
+        assert_eq!(
+            rpc.details[0].type_url,
+            "type.googleapis.com/google.rpc.ErrorInfo"
+        );
     }
 }

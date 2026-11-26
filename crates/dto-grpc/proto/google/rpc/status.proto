@@ -1,0 +1,20 @@
+// Vendored subset of googleapis' `google/rpc/status.proto`
+// (https://github.com/googleapis/googleapis, Apache-2.0). Same package,
+// message name and field numbers as upstream, so the bytes in
+// `grpc-status-details-bin` are the standard rich-error encoding any
+// gRPC client decodes. Vendored rather than taken from `tonic-types` to
+// keep this crate's dependencies as they are.
+
+syntax = "proto3";
+
+package google.rpc;
+
+import "google/protobuf/any.proto";
+
+// The `Status` type defines a logical error model, carried in gRPC's
+// `grpc-status-details-bin` trailer.
+message Status {
+  int32 code = 1; // A `google.rpc.Code` value; matches the gRPC status code.
+  string message = 2; // Developer-facing message, in English.
+  repeated google.protobuf.Any details = 3; // Typed error details.
+}

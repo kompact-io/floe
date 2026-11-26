@@ -28,8 +28,11 @@ impl From<anyhow::Error> for SelfPayError {
     }
 }
 
-impl From<floe_client::Error> for SelfPayError {
-    fn from(e: floe_client::Error) -> Self {
+impl<E> From<floe_client::Error<E>> for SelfPayError
+where
+    floe_client::Error<E>: std::error::Error + Send + Sync + 'static,
+{
+    fn from(e: floe_client::Error<E>) -> Self {
         SelfPayError::Other(e.into())
     }
 }
