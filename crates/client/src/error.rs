@@ -11,6 +11,12 @@ pub enum Error {
     Message(String),
     #[error("{msg}: {source}")]
     Context { msg: String, source: Box<Error> },
+    /// A non-2xx HTTP response (either `http-*` scheme). `message` is the
+    /// server's `ErrorBody.error`, or the raw body if that didn't decode.
+    /// `Display` keeps the earlier `"http {code}: {message}"` text, so
+    /// callers still matching on the string keep working.
+    #[error("http {code}: {message}")]
+    Status { code: u16, message: String },
 
     // `reqwest`/`gloo-net` are only actually dependencies when a
     // `http-*` scheme feature turns them on (native) or unconditionally

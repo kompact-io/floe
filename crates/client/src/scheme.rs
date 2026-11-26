@@ -114,8 +114,13 @@ async fn connect_grpc_with_retry(
 /// compiles in -- `Backend` itself isn't object-safe (its methods are
 /// `async fn`s), so this enum plus a hand-delegated `impl Backend`
 /// stands in for `Box<dyn Backend>`.
+///
+/// Cheap to `Clone` for every variant (clones share the underlying
+/// connection), so clone it to run requests concurrently -- `Backend`
+/// methods take `&mut self`.
+#[derive(Clone)]
 pub enum AnyClient {
-    // Boxed: `grpc::Client` (two tonic channels) dwarfs the other two
+    // Boxed: `grpc::Client` (three tonic clients over one `Channel`) dwarfs the other two
     // (a bare address `String` each) -- unboxed, every `AnyClient`
     // would pay the gRPC variant's size regardless of which scheme it
     // holds.

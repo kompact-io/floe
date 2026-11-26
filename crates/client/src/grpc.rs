@@ -23,6 +23,9 @@ use floe_dto_http::submit as hs;
 
 use crate::common::{Backend, TxHash};
 
+/// Three tonic clients over one `Channel`. Cloning shares that HTTP/2
+/// connection, so a clone per concurrent request is cheap.
+#[derive(Clone)]
 pub struct Client {
     query: QueryServiceClient<Channel>,
     submit: SubmitServiceClient<Channel>,

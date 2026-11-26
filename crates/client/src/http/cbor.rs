@@ -82,10 +82,13 @@ impl Client {
 
 fn decode<T: for<'b> minicbor::Decode<'b, ()>>(status: u16, body: &[u8]) -> Result<T> {
     if !(200..300).contains(&status) {
-        let msg = minicbor::decode::<ErrorBody>(body)
+        let message = minicbor::decode::<ErrorBody>(body)
             .map(|e| e.error)
             .unwrap_or_else(|_| hex::encode(body));
-        return Err(Error::msg(format!("http {status}: {msg}")));
+        return Err(Error::Status {
+            code: status,
+            message,
+        });
     }
     Ok(minicbor::decode(body)?)
 }
