@@ -33,7 +33,10 @@ hex = "0.4"
 futures-util = "0.3"
 http = "1"
 minicbor = { version = "2.3.0", features = ["derive", "alloc", "half"] }
-pallas-network = "1.4"
+# Follow amaru's pallas-network pin (its workspace Cargo.toml), not the
+# latest release -- `cargo outdated` will show a newer 1.x; ignore it.
+# Bump only when amaru does.
+pallas-network = "0.34.0"
 amaru-kernel = { git = "https://github.com/kompact-io/amaru", branch = "nix-proper" }
 amaru-network = { git = "https://github.com/kompact-io/amaru", branch = "nix-proper" }
 amaru-ouroboros = { git = "https://github.com/kompact-io/amaru", branch = "nix-proper" }
@@ -45,7 +48,7 @@ rayon = "1"
 # rustls backend, not native-tls -- no OpenSSL/system-TLS dependency,
 # same cert-verification story everywhere this builds. `floe-client`'s
 # only non-wasm32 consumer (`http_json`/`http_cbor`'s transport).
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 rusqlite = { version = "0.40", features = ["bundled", "fallible_uint", "load_extension"] }
 schemars = "1.2.3"
 serde = { version = "1", features = ["derive"] }
@@ -57,13 +60,13 @@ tikv-jemalloc-ctl = "0.7.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }
 tonic = "0.14"
 tower = "0.5"
-tower-http = { version = "0.6", features = ["cors"] }
+tower-http = { version = "0.7", features = ["cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # wasm32-only. `wasm-bindgen` pinned to match nixpkgs' `wasm-bindgen-cli`
 # exactly (currently 0.2.127) -- bump both together, or glue generation
 # fails outright.
-gloo-net = { version = "0.6", default-features = false, features = ["http"] }
+gloo-net = { version = "0.8", default-features = false, features = ["http"] }
 js-sys = "0.3"
 wasm-bindgen = "=0.2.130" # must match nix
 # Not called directly -- `#[wasm_bindgen]`'s own macro expansion on an
