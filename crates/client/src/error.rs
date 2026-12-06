@@ -115,7 +115,10 @@ fn snippet(body: &[u8]) -> String {
 /// than it expects, so the log line says which server it was.
 fn build_note(server_build: Option<&str>) -> String {
     match server_build {
-        Some(b) => format!("server build {b}, client build {}", floe_build_info::VERSION_LINE),
+        Some(b) => format!(
+            "server build {b}, client build {}",
+            floe_build_info::VERSION_LINE
+        ),
         None => format!(
             "no {} header: not floe, or a floe that predates it; client build {}",
             floe_build_info::HEADER,

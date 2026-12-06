@@ -140,7 +140,10 @@ impl<C> Encode<C> for Reason {
 
 #[cfg(feature = "cbor")]
 impl<'b, C> Decode<'b, C> for Reason {
-    fn decode(d: &mut minicbor::Decoder<'b>, _ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
+    fn decode(
+        d: &mut minicbor::Decoder<'b>,
+        _ctx: &mut C,
+    ) -> Result<Self, minicbor::decode::Error> {
         Ok(Reason::parse(d.str()?))
     }
 }

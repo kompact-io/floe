@@ -37,11 +37,7 @@ impl Client {
         decode(reply)
     }
 
-    async fn post<Req: minicbor::Encode<()>>(
-        &self,
-        path: &str,
-        req: &Req,
-    ) -> Result<Reply> {
+    async fn post<Req: minicbor::Encode<()>>(&self, path: &str, req: &Req) -> Result<Reply> {
         let mut body = Vec::new();
         minicbor::encode(req, &mut body)?;
         self.http

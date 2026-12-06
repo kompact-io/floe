@@ -258,8 +258,9 @@ where
         Format::Json => serde_json::from_slice(body)
             .map_err(|e| invalid_argument(format!("invalid JSON body: {e}"))),
         #[cfg(feature = "http-cbor")]
-        Format::Cbor => minicbor::decode(body)
-            .map_err(|e| invalid_argument(format!("invalid CBOR body: {e}"))),
+        Format::Cbor => {
+            minicbor::decode(body).map_err(|e| invalid_argument(format!("invalid CBOR body: {e}")))
+        }
     }
 }
 

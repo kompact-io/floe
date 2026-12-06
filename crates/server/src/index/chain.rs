@@ -39,7 +39,8 @@ use amaru_kernel::cardano::protocol_version::ProtocolVersion;
 use amaru_kernel::cardano::verification_key::VerificationKey;
 use amaru_kernel::cardano::vrf_cert::VrfCert;
 use amaru_kernel::{
-    BlockHeight, Bytes, Hash, Header, HeaderHash, NetworkPoint, ORIGIN_HASH, Point, PoolId, RawBlock, Slot, vrf,
+    BlockHeight, Bytes, Hash, Header, HeaderHash, NetworkPoint, ORIGIN_HASH, Point, PoolId,
+    RawBlock, Slot, vrf,
 };
 use amaru_ouroboros_traits::stores::chain_store::{
     BaseReadChainStore, ReadChainStore, WriteChainStore,

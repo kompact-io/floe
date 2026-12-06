@@ -8,7 +8,6 @@
 //! Requires both `schema` (the derive) and `metrics` (gates
 //! `health::RunHealth` and friends) features.
 
-use floe_dto_http::{ErrorBody, Reason};
 use floe_dto_http::cardano::{Asset, Datum, Multiasset, Script, ScriptLang, TxInput, TxOutput};
 use floe_dto_http::health::{BuildInfo, HealthResponse, MetricsResponse, RequestCount, RunHealth};
 use floe_dto_http::query::{
@@ -17,6 +16,7 @@ use floe_dto_http::query::{
     Tx, TxoRef, Utxo,
 };
 use floe_dto_http::submit::SubmitTxResponse;
+use floe_dto_http::{ErrorBody, Reason};
 use schemars::schema_for;
 
 macro_rules! entry {

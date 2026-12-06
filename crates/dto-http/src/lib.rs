@@ -87,4 +87,3 @@ pub(crate) fn de_hex_array_opt<'de, D: Deserializer<'de>, const N: usize>(
     })
     .transpose()
 }
-

@@ -37,8 +37,8 @@ use amaru_kernel::cardano::value::Value;
 use amaru_kernel::cardano::vrf_cert::{VRF_PROOF, VrfCert};
 use amaru_kernel::cardano::witness_set::WitnessSet;
 use amaru_kernel::{
-    BlockBodyBuilder, BlockBodyCommitment, BlockBuilderConstraints, Bytes, Ed25519Signature,
-    Epoch, EraBound, EraHistory, EraParams, EraSummary, Hash, Int, KesPeriod, NonEmptyVec, Slot,
+    BlockBodyBuilder, BlockBodyCommitment, BlockBuilderConstraints, Bytes, Ed25519Signature, Epoch,
+    EraBound, EraHistory, EraParams, EraSummary, Hash, Int, KesPeriod, NonEmptyVec, Slot,
     VerificationKey, cbor, vrf,
 };
 use std::time::Duration;

@@ -510,10 +510,7 @@ impl Backend for Client {
         }
     }
 
-    async fn submit_tx(
-        &mut self,
-        raw: Vec<u8>,
-    ) -> Result<hs::SubmitTxResponse, submit_tx::Error> {
+    async fn submit_tx(&mut self, raw: Vec<u8>) -> Result<hs::SubmitTxResponse, submit_tx::Error> {
         let resp = self
             .submit
             .submit_tx(SubmitTxRequest {

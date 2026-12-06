@@ -65,7 +65,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # fails outright.
 gloo-net = { version = "0.6", default-features = false, features = ["http"] }
 js-sys = "0.3"
-wasm-bindgen = "=0.2.129" # must match nix
+wasm-bindgen = "=0.2.130" # must match nix
 # Not called directly -- `#[wasm_bindgen]`'s own macro expansion on an
 # async method needs this crate name in scope (`future_to_promise`).
 wasm-bindgen-futures = "0.4"

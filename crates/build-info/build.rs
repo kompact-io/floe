@@ -55,7 +55,10 @@ fn watch_git(dir: &Path, workspace: &Path) {
         if let Some(r) = git(dir, &["symbolic-ref", "-q", "HEAD"]) {
             println!("cargo:rerun-if-changed={}", git_dir.join(r).display());
         }
-        println!("cargo:rerun-if-changed={}", git_dir.join("packed-refs").display());
+        println!(
+            "cargo:rerun-if-changed={}",
+            git_dir.join("packed-refs").display()
+        );
     }
     for p in ["crates", "nix", "Cargo.toml", "Cargo.lock", "flake.nix"] {
         println!("cargo:rerun-if-changed={}", workspace.join(p).display());

@@ -497,9 +497,7 @@ fn parse_predicate(predicate: Option<q::UtxoPredicate>) -> Result<AddressFilter,
         ));
     }
     let address = pattern.address.ok_or_else(|| {
-        unimplemented(
-            "SearchUtxos requires an address pattern; no other match kind is supported",
-        )
+        unimplemented("SearchUtxos requires an address pattern; no other match kind is supported")
     })?;
     address_filter_from_pattern(address, "SearchUtxos")
 }
