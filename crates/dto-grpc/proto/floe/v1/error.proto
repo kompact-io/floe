@@ -34,10 +34,11 @@ enum Reason {
   SINCE_TOO_OLD = 4; // OUT_OF_RANGE: SearchUtxos `since` predates retained history. Detail: `Stale`.
   SINCE_ROLLED_BACK = 5; // ABORTED: SearchUtxos `since` is within retained history but not on chain. Detail: `Stale`.
   SINCE_UNKNOWN = 6; // OUT_OF_RANGE: SearchUtxos `since.hash` not found and no `since.slot` to classify it by.
-  TX_REJECTED = 7; // INVALID_ARGUMENT: SubmitTx's tx didn't decode, or amaru rejected it. `message` is the reason.
+  TX_REJECTED = 7; // INVALID_ARGUMENT: SubmitTx's tx didn't decode, or amaru rejected it. `message` is the reason. Detail, when recognised: `Rejection`.
   SUBMIT_UNAVAILABLE = 8; // UNAVAILABLE: amaru's submit-api is unreachable.
   UNIMPLEMENTED = 9; // UNIMPLEMENTED: the RPC, or this request shape, isn't supported.
   INTERNAL = 10; // INTERNAL: floe's own failure.
+  SUBMIT_BUSY = 11; // UNAVAILABLE: SubmitTx -- amaru's mempool is full. Backpressure: retry later.
 }
 
 // Detail for SINCE_TOO_OLD and SINCE_ROLLED_BACK: the oldest block floe
@@ -45,4 +46,20 @@ enum Reason {
 // history, and the point itself is always a valid `since`.
 message Stale {
   floe.v1.query.ChainPoint oldest_retained = 1;
+}
+
+// Detail for TX_REJECTED, when floe recognised the cause from the node's
+// rejection text. Mirrors `floe-dto-http`'s `RejectionDetail` field for
+// field: `kind` is a string (not an enum) so a newer server can add
+// kinds, as `ErrorInfo.reason` does; which fields are set depends on
+// `kind` -- see `RejectionKind`'s table in `floe-dto-http`'s error.rs.
+message Rejection {
+  string kind = 1; // already_known | missing_input | not_yet_valid | oversize
+  optional bytes tx_hash = 2; // missing_input
+  optional uint64 index = 3; // missing_input
+  optional uint64 current_slot = 4; // not_yet_valid
+  optional uint64 valid_from = 5; // not_yet_valid
+  optional uint64 valid_until = 6; // not_yet_valid
+  optional uint64 supplied = 7; // oversize
+  optional uint64 limit = 8; // oversize
 }

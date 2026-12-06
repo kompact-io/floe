@@ -168,7 +168,9 @@ fn status_code(reason: Reason) -> StatusCode {
     match reason {
         Reason::InvalidArgument | Reason::TxRejected => StatusCode::BAD_REQUEST,
         Reason::NotFound | Reason::Unimplemented => StatusCode::NOT_FOUND,
-        Reason::NotReady | Reason::SubmitUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+        Reason::NotReady | Reason::SubmitUnavailable | Reason::SubmitBusy => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
         Reason::SinceTooOld | Reason::SinceUnknown => StatusCode::GONE,
         Reason::SinceRolledBack => StatusCode::CONFLICT,
         Reason::Internal => StatusCode::INTERNAL_SERVER_ERROR,
@@ -188,6 +190,7 @@ fn dto_reason(reason: Reason) -> floe_dto_http::Reason {
         Reason::SinceRolledBack => R::SinceRolledBack,
         Reason::SinceUnknown => R::SinceUnknown,
         Reason::TxRejected => R::TxRejected,
+        Reason::SubmitBusy => R::SubmitBusy,
         Reason::SubmitUnavailable => R::SubmitUnavailable,
         Reason::Unimplemented => R::Unimplemented,
         Reason::Internal => R::Internal,
@@ -199,6 +202,9 @@ fn error_body(e: &Error) -> ErrorBody {
         error: e.to_string(),
         reason: dto_reason(e.reason()),
         oldest_retained: e.oldest_retained().map(|p| chain_point_dto(Some(p))),
+        rejection: e
+            .rejected()
+            .map(|r| Box::new(floe_dto_http::RejectionDetail::from(r))),
     }
 }
 
@@ -589,7 +595,11 @@ async fn submit_handler(
 async fn submit_tx(st: &Ctx, raw: &[u8]) -> Result<s::SubmitTxResponse, Error> {
     match st.submit(raw).await {
         SubmitOutcome::Accepted { tx_hash } => Ok(s::SubmitTxResponse { r#ref: tx_hash }),
-        SubmitOutcome::Rejected { reason } => Err(Error::TxRejected(reason)),
+        SubmitOutcome::Rejected { reason, rejected } => Err(Error::TxRejected {
+            message: reason,
+            rejected,
+        }),
+        SubmitOutcome::Busy { reason } => Err(Error::SubmitBusy(reason)),
         SubmitOutcome::Unavailable { reason } => Err(Error::SubmitUnavailable(reason)),
     }
 }
@@ -647,6 +657,9 @@ mod tests {
             let reason = e.reason();
             let point = e.oldest_retained();
             let message = e.to_string();
+            let want = e
+                .rejected()
+                .map(|r| Box::new(floe_dto_http::RejectionDetail::from(r)));
             let (status, bytes) = body_of(err_response(Format::Json, e)).await;
 
             assert_eq!(status, status_code(reason));
@@ -654,6 +667,7 @@ mod tests {
             assert_eq!(body.error, message);
             assert_eq!(body.reason, dto_reason(reason));
             assert_eq!(body.oldest_retained.map(|p| p.slot), point.map(|p| p.slot));
+            assert_eq!(body.rejection, want);
         }
     }
 
@@ -662,10 +676,14 @@ mod tests {
     async fn every_error_renders_a_typed_cbor_body() {
         for e in crate::serve::error::tests::samples() {
             let reason = e.reason();
+            let want = e
+                .rejected()
+                .map(|r| Box::new(floe_dto_http::RejectionDetail::from(r)));
             let (status, bytes) = body_of(err_response(Format::Cbor, e)).await;
             assert_eq!(status, status_code(reason));
             let body: ErrorBody = minicbor::decode(&bytes).unwrap();
             assert_eq!(body.reason, dto_reason(reason));
+            assert_eq!(body.rejection, want);
         }
     }
 

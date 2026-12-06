@@ -13,6 +13,7 @@
 //! do with it but log and retry.
 
 use crate::serve::ctx::{BlockPoint, NotReady, Stale, StaleReason};
+use crate::serve::reject::Rejected;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -25,7 +26,13 @@ pub enum Error {
     /// A `since` that can't be resolved. `SearchUtxos` only.
     Stale(StaleReason),
     /// The tx didn't decode, or amaru rejected it. `SubmitTx` only.
-    TxRejected(String),
+    /// `rejected` is what floe recognised of why, if anything.
+    TxRejected {
+        message: String,
+        rejected: Option<Rejected>,
+    },
+    /// amaru's mempool is full: backpressure. `SubmitTx` only.
+    SubmitBusy(String),
     /// amaru's submit-api couldn't be reached. `SubmitTx` only.
     SubmitUnavailable(String),
     /// The RPC, or this shape of request, isn't supported.
@@ -47,13 +54,14 @@ pub enum Reason {
     SinceRolledBack,
     SinceUnknown,
     TxRejected,
+    SubmitBusy,
     SubmitUnavailable,
     Unimplemented,
     Internal,
 }
 
 impl Reason {
-    pub const ALL: [Reason; 10] = [
+    pub const ALL: [Reason; 11] = [
         Reason::InvalidArgument,
         Reason::NotFound,
         Reason::NotReady,
@@ -61,6 +69,7 @@ impl Reason {
         Reason::SinceRolledBack,
         Reason::SinceUnknown,
         Reason::TxRejected,
+        Reason::SubmitBusy,
         Reason::SubmitUnavailable,
         Reason::Unimplemented,
         Reason::Internal,
@@ -75,6 +84,7 @@ impl Reason {
             Reason::SinceRolledBack => "SINCE_ROLLED_BACK",
             Reason::SinceUnknown => "SINCE_UNKNOWN",
             Reason::TxRejected => "TX_REJECTED",
+            Reason::SubmitBusy => "SUBMIT_BUSY",
             Reason::SubmitUnavailable => "SUBMIT_UNAVAILABLE",
             Reason::Unimplemented => "UNIMPLEMENTED",
             Reason::Internal => "INTERNAL",
@@ -103,10 +113,19 @@ impl Error {
             Error::Stale(StaleReason::TooOld { .. }) => Reason::SinceTooOld,
             Error::Stale(StaleReason::RolledBack { .. }) => Reason::SinceRolledBack,
             Error::Stale(StaleReason::Unknown) => Reason::SinceUnknown,
-            Error::TxRejected(_) => Reason::TxRejected,
+            Error::TxRejected { .. } => Reason::TxRejected,
+            Error::SubmitBusy(_) => Reason::SubmitBusy,
             Error::SubmitUnavailable(_) => Reason::SubmitUnavailable,
             Error::Unimplemented(_) => Reason::Unimplemented,
             Error::Internal(_) => Reason::Internal,
+        }
+    }
+
+    /// What floe recognised as the cause of a `TxRejected`.
+    pub fn rejected(&self) -> Option<&Rejected> {
+        match self {
+            Error::TxRejected { rejected, .. } => rejected.as_ref(),
+            _ => None,
         }
     }
 
@@ -127,7 +146,8 @@ impl std::fmt::Display for Error {
         match self {
             Error::InvalidArgument(m)
             | Error::NotFound(m)
-            | Error::TxRejected(m)
+            | Error::TxRejected { message: m, .. }
+            | Error::SubmitBusy(m)
             | Error::SubmitUnavailable(m)
             | Error::Unimplemented(m)
             | Error::Internal(m) => f.write_str(m),
@@ -163,7 +183,37 @@ pub(crate) mod tests {
                 oldest_retained: point,
             }),
             Error::Stale(StaleReason::Unknown),
-            Error::TxRejected("bad tx".into()),
+            Error::TxRejected {
+                message: "bad tx".into(),
+                rejected: None,
+            },
+            Error::TxRejected {
+                message: "duplicate".into(),
+                rejected: Some(Rejected::AlreadyKnown),
+            },
+            Error::TxRejected {
+                message: "missing".into(),
+                rejected: Some(Rejected::MissingInput {
+                    tx_hash: [9; 32],
+                    index: 2,
+                }),
+            },
+            Error::TxRejected {
+                message: "early".into(),
+                rejected: Some(Rejected::NotYetValid {
+                    current_slot: 1,
+                    valid_from: 5,
+                    valid_until: None,
+                }),
+            },
+            Error::TxRejected {
+                message: "big".into(),
+                rejected: Some(Rejected::Oversize {
+                    supplied: Some(9),
+                    limit: None,
+                }),
+            },
+            Error::SubmitBusy("full".into()),
             Error::SubmitUnavailable("down".into()),
             Error::Unimplemented("nope".into()),
             Error::Internal("oops".into()),

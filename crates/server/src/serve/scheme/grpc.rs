@@ -85,7 +85,7 @@ fn code(reason: Reason) -> Code {
     match reason {
         Reason::InvalidArgument | Reason::TxRejected => Code::InvalidArgument,
         Reason::NotFound => Code::NotFound,
-        Reason::NotReady | Reason::SubmitUnavailable => Code::Unavailable,
+        Reason::NotReady | Reason::SubmitUnavailable | Reason::SubmitBusy => Code::Unavailable,
         Reason::SinceTooOld | Reason::SinceUnknown => Code::OutOfRange,
         Reason::SinceRolledBack => Code::Aborted,
         Reason::Unimplemented => Code::Unimplemented,
@@ -105,9 +105,26 @@ fn proto_reason(reason: Reason) -> fe::Reason {
         Reason::SinceRolledBack => fe::Reason::SinceRolledBack,
         Reason::SinceUnknown => fe::Reason::SinceUnknown,
         Reason::TxRejected => fe::Reason::TxRejected,
+        Reason::SubmitBusy => fe::Reason::SubmitBusy,
         Reason::SubmitUnavailable => fe::Reason::SubmitUnavailable,
         Reason::Unimplemented => fe::Reason::Unimplemented,
         Reason::Internal => fe::Reason::Internal,
+    }
+}
+
+/// `serve::reject`'s facts as the proto detail: the same flat shape as
+/// `floe_dto_http::RejectionDetail`, which does the field mapping.
+fn rejection_proto(r: &crate::serve::reject::Rejected) -> fe::Rejection {
+    let d = floe_dto_http::RejectionDetail::from(r);
+    fe::Rejection {
+        kind: d.kind.as_str().to_string(),
+        tx_hash: d.tx_hash.map(|h| h.to_vec()),
+        index: d.index,
+        current_slot: d.current_slot,
+        valid_from: d.valid_from,
+        valid_until: d.valid_until,
+        supplied: d.supplied,
+        limit: d.limit,
     }
 }
 
@@ -126,6 +143,9 @@ pub(crate) fn status(e: Error) -> Status {
             oldest_retained: Some(chain_point(Some(p))),
         };
         details.push(Any::from_msg(&stale).expect("Stale always encodes"));
+    }
+    if let Some(r) = e.rejected() {
+        details.push(Any::from_msg(&rejection_proto(r)).expect("Rejection always encodes"));
     }
     let rpc = RpcStatus {
         code: code as i32,
@@ -1138,6 +1158,7 @@ mod tests {
             let reason = e.reason();
             let point = e.oldest_retained();
             let message = e.to_string();
+            let want = e.rejected().map(floe_dto_http::RejectionDetail::from);
             let s = status(e);
 
             assert_eq!(s.code(), code(reason));
@@ -1159,6 +1180,34 @@ mod tests {
                 }
                 None => assert!(stale.is_none(), "{reason:?} should carry no Stale"),
             }
+
+            let got = rpc
+                .details
+                .iter()
+                .find_map(|a| a.to_msg::<fe::Rejection>().ok());
+            assert_eq!(
+                got.map(|r| (
+                    r.kind,
+                    r.tx_hash,
+                    r.index,
+                    r.current_slot,
+                    r.valid_from,
+                    r.valid_until,
+                    r.supplied,
+                    r.limit
+                )),
+                want.map(|d| (
+                    d.kind.as_str().to_string(),
+                    d.tx_hash.map(|h| h.to_vec()),
+                    d.index,
+                    d.current_slot,
+                    d.valid_from,
+                    d.valid_until,
+                    d.supplied,
+                    d.limit
+                )),
+                "{reason:?}"
+            );
         }
     }
 

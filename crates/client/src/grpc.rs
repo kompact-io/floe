@@ -81,10 +81,25 @@ fn reason_dto(name: &str) -> Reason {
         Some(fe::Reason::SinceRolledBack) => Reason::SinceRolledBack,
         Some(fe::Reason::SinceUnknown) => Reason::SinceUnknown,
         Some(fe::Reason::TxRejected) => Reason::TxRejected,
+        Some(fe::Reason::SubmitBusy) => Reason::SubmitBusy,
         Some(fe::Reason::SubmitUnavailable) => Reason::SubmitUnavailable,
         Some(fe::Reason::Unimplemented) => Reason::Unimplemented,
         Some(fe::Reason::Internal) => Reason::Internal,
         Some(fe::Reason::Unspecified) | None => Reason::Unknown(name.to_string()),
+    }
+}
+
+/// The proto detail as the HTTP DTO: same flat shape, field for field.
+fn rejection_dto(r: fe::Rejection) -> floe_dto_http::RejectionDetail {
+    floe_dto_http::RejectionDetail {
+        kind: floe_dto_http::RejectionKind::parse(&r.kind),
+        tx_hash: r.tx_hash.and_then(|h| h.try_into().ok()),
+        index: r.index,
+        current_slot: r.current_slot,
+        valid_from: r.valid_from,
+        valid_until: r.valid_until,
+        supplied: r.supplied,
+        limit: r.limit,
     }
 }
 
@@ -106,6 +121,11 @@ fn floe_body(s: &tonic::Status) -> Option<ErrorBody> {
         error: s.message().to_string(),
         reason: reason_dto(&info.reason),
         oldest_retained,
+        rejection: rpc
+            .details
+            .iter()
+            .find_map(|a| a.to_msg::<fe::Rejection>().ok())
+            .map(|r| Box::new(rejection_dto(r))),
     })
 }
 

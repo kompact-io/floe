@@ -30,7 +30,7 @@ pub mod health;
 pub mod query;
 pub mod submit;
 
-pub use error::{ErrorBody, Reason};
+pub use error::{ErrorBody, Reason, RejectionDetail, RejectionKind};
 
 pub type TxHash = [u8; 32];
 

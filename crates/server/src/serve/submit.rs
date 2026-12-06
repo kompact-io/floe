@@ -75,8 +75,14 @@ pub enum SubmitOutcome {
     /// wrong, not floe's or amaru's own availability.
     Rejected {
         reason: String,
+        /// What floe recognised of why, if anything -- see `serve::reject`.
+        rejected: Option<crate::serve::reject::Rejected>,
     },
-    /// amaru's submit-api itself is unreachable.
+    /// amaru's mempool is full: backpressure, not a verdict on the tx.
+    Busy {
+        reason: String,
+    },
+    /// amaru's submit-api itself is unreachable, or failed.
     Unavailable {
         reason: String,
     },

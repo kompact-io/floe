@@ -296,6 +296,13 @@ impl ServerProc {
     /// address, kept as two fields only so call sites read the same
     /// either way they mean to connect.
     fn spawn(db_path: &Path) -> Self {
+        // `--amaru-submit-api` is mandatory (`SubmitTx` is always mounted);
+        // most tests never submit, so a placeholder that's never dialed.
+        Self::spawn_with_amaru(db_path, "127.0.0.1:1")
+    }
+
+    /// As `spawn`, with `SubmitTx` forwarding to `amaru_submit_api`.
+    fn spawn_with_amaru(db_path: &Path, amaru_submit_api: &str) -> Self {
         let addr = format!("127.0.0.1:{}", free_port());
         let http_addr = format!("127.0.0.1:{}", free_port());
         let mut cmd = Command::new(bin_path("floe"));
@@ -311,11 +318,8 @@ impl ServerProc {
             &http_addr,
             "--http-json",
             "--http-cbor",
-            // `--amaru-submit-api` is mandatory now (`SubmitTx` is always
-            // mounted); none of these tests exercise submission, so a
-            // placeholder that's never dialed is enough.
             "--amaru-submit-api",
-            "127.0.0.1:1",
+            amaru_submit_api,
         ]);
         let child = cmd.spawn().expect("spawn `floe run`");
         wait_for_port(&addr);
@@ -646,4 +650,127 @@ fn search_utxos_reports_stale_for_an_unknown_since_hash() {
     );
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("stale"));
+}
+
+// --- SubmitTx: amaru's reply becomes a typed rejection ----------------------
+
+/// A stand-in for amaru's submit-api: answers every POST with whatever
+/// `reply` holds, as amaru does -- a status and a plain-text body.
+async fn fake_amaru(reply: std::sync::Arc<std::sync::Mutex<(u16, String)>>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (status, body) = reply.lock().unwrap().clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    addr
+}
+
+/// The smallest transaction floe will decode: `[{0: [], 1: [], 2: 0}, {}, true, null]`.
+const EMPTY_TX: [u8; 11] = [
+    0x84, 0xa3, 0x00, 0x80, 0x01, 0x80, 0x02, 0x00, 0xa0, 0xf5, 0xf6,
+];
+
+/// One server, one fake amaru, every scheme: each reply amaru can give
+/// reaches the caller as the same `Rejection`. This is the path
+/// `floe-server`'s `serve::reject` exists for.
+#[tokio::test]
+async fn amarus_submit_replies_become_typed_rejections_over_every_scheme() {
+    use floe_client::Rejection;
+
+    let reply = std::sync::Arc::new(std::sync::Mutex::new((0u16, String::new())));
+    let amaru = fake_amaru(reply.clone()).await;
+    let db = TempDb::create();
+    seed(db.path());
+    let server = ServerProc::spawn_with_amaru(db.path(), &amaru);
+
+    let hash = "123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0";
+    let cases: Vec<(u16, String, Rejection)> = vec![
+        (
+            409,
+            "Transaction is a duplicate".into(),
+            Rejection::AlreadyKnown,
+        ),
+        (503, "Mempool is full".into(), Rejection::Busy),
+        (503, "mempool timed out".into(), Rejection::Unavailable),
+        (500, "mempool unavailable".into(), Rejection::Unavailable),
+        (
+            400,
+            format!("unknown (but required) transaction input or reference input: {hash}#3"),
+            Rejection::MissingInput(TxoRef {
+                hash: hex::decode(hash).unwrap().try_into().unwrap(),
+                index: 3,
+            }),
+        ),
+        (
+            400,
+            "invalid transaction validity interval: current slot 100 not within \
+             transaction validity interval [160, +∞)"
+                .into(),
+            Rejection::NotYetValid { wait_slots: 60 },
+        ),
+        (
+            400,
+            "invalid transaction validity interval: current slot 500 not within \
+             transaction validity interval [-∞, 400)"
+                .into(),
+            Rejection::Refused,
+        ),
+        (
+            400,
+            "transaction too large: provided 20000 bytes, maximum 16384 bytes".into(),
+            Rejection::Oversize {
+                supplied: Some(20000),
+                limit: Some(16384),
+            },
+        ),
+        (
+            400,
+            "wording amaru has never used".into(),
+            Rejection::Refused,
+        ),
+    ];
+
+    let mut grpc = floe_client::grpc::Client::connect(&format!("http://{}", server.addr))
+        .await
+        .unwrap();
+    let mut json = floe_client::http::json::Client::connect(&server.http_json_addr)
+        .await
+        .unwrap();
+    let mut cbor = floe_client::http::cbor::Client::connect(&server.http_cbor_addr)
+        .await
+        .unwrap();
+
+    for (status, body, want) in cases {
+        *reply.lock().unwrap() = (status, body.clone());
+        for (scheme, got) in [
+            (
+                "grpc",
+                Rejection::of(&grpc.submit_tx(EMPTY_TX.to_vec()).await.unwrap_err()),
+            ),
+            (
+                "json",
+                Rejection::of(&json.submit_tx(EMPTY_TX.to_vec()).await.unwrap_err()),
+            ),
+            (
+                "cbor",
+                Rejection::of(&cbor.submit_tx(EMPTY_TX.to_vec()).await.unwrap_err()),
+            ),
+        ] {
+            assert_eq!(got, want, "{scheme}: amaru said {status} {body:?}");
+        }
+    }
 }

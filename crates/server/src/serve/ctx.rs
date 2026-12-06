@@ -59,6 +59,7 @@ impl Ctx {
             Err(e) => {
                 return SubmitOutcome::Rejected {
                     reason: e.to_string(),
+                    rejected: None,
                 };
             }
         };
@@ -71,13 +72,38 @@ impl Ctx {
             Ok((status, _body)) if (200..300).contains(&status) => {
                 SubmitOutcome::Accepted { tx_hash }
             }
-            Ok((_status, body)) => SubmitOutcome::Rejected {
-                reason: format!("rejected by amaru: {body}"),
-            },
+            Ok((status, body)) => classify_reply(status, body),
             Err(e) => SubmitOutcome::Unavailable {
                 reason: format!("amaru submit-api unavailable: {e}"),
             },
         }
+    }
+}
+
+/// A non-2xx amaru reply as a `SubmitOutcome`, logging what decided it.
+/// One line per reply, at `target=floe::submit`; `unrecognized` is at
+/// `warn` -- see `serve::reject` for what to do when it appears.
+fn classify_reply(status: u16, body: String) -> SubmitOutcome {
+    use crate::serve::reject::{self, Verdict};
+    let c = reject::classify(status, &body);
+    if c.rule == reject::UNRECOGNIZED {
+        tracing::warn!(target: "floe::submit", status, rule = c.rule, body = %body,
+            "unrecognised amaru submit reply; has its wording changed? see serve/reject.rs");
+    } else {
+        tracing::info!(target: "floe::submit", status, rule = c.rule, body = %body,
+            "amaru submit reply");
+    }
+    match c.verdict {
+        Verdict::Rejected(rejected) => SubmitOutcome::Rejected {
+            reason: format!("rejected by amaru: {body}"),
+            rejected,
+        },
+        Verdict::Busy => SubmitOutcome::Busy {
+            reason: format!("amaru is busy: {body}"),
+        },
+        Verdict::Unavailable => SubmitOutcome::Unavailable {
+            reason: format!("amaru submit-api failed ({status}): {body}"),
+        },
     }
 }
 

@@ -241,22 +241,86 @@ pub mod search_utxos {
 /// `SubmitTx`'s own errors.
 pub mod submit_tx {
     use super::*;
+    use floe_dto_http::query::TxoRef;
+    use floe_dto_http::{RejectionDetail, RejectionKind};
 
     #[derive(Debug, Clone, PartialEq, Eq, ThisError)]
     pub enum Error {
         /// The tx didn't decode, or the node rejected it. `reason` is the
-        /// node's own explanation, as text.
+        /// node's own explanation, as text, for humans. `cause` is what
+        /// floe recognised from it -- `None` when it didn't, or when this
+        /// client doesn't know the kind.
         #[error("{reason}")]
-        Rejected { reason: String },
+        Rejected {
+            reason: String,
+            cause: Option<Cause>,
+        },
+        /// The node's mempool is full. Backpressure: retry later.
+        #[error("{message}")]
+        Busy { message: String },
         /// The node's submit API couldn't be reached. Retry later.
         #[error("{message}")]
         Unavailable { message: String },
     }
 
+    /// Why the node rejected a tx, as floe recognised it (see
+    /// [`RejectionDetail`]).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Cause {
+        /// The node already has this exact tx.
+        AlreadyKnown,
+        /// A named input is unknown to the node: spent, or not yet
+        /// visible to it. Evidence, not a verdict.
+        MissingInput(TxoRef),
+        /// Valid from a slot ahead of the node's. Floe only says this
+        /// when waiting cures it.
+        NotYetValid {
+            current_slot: u64,
+            valid_from: u64,
+            valid_until: Option<u64>,
+        },
+        /// Over a size or budget limit; bytes, when the node said.
+        Oversize {
+            supplied: Option<u64>,
+            limit: Option<u64>,
+        },
+    }
+
+    impl Cause {
+        /// `None` for a kind this client doesn't know, or a known kind
+        /// missing a field it needs -- both are an unrecognised cause,
+        /// never a guess.
+        fn from_detail(d: &RejectionDetail) -> Option<Self> {
+            match d.kind {
+                RejectionKind::AlreadyKnown => Some(Cause::AlreadyKnown),
+                RejectionKind::MissingInput => Some(Cause::MissingInput(TxoRef {
+                    hash: d.tx_hash?,
+                    index: u16::try_from(d.index?).ok()?,
+                })),
+                RejectionKind::NotYetValid => Some(Cause::NotYetValid {
+                    current_slot: d.current_slot?,
+                    valid_from: d.valid_from?,
+                    valid_until: d.valid_until,
+                }),
+                RejectionKind::Oversize => Some(Cause::Oversize {
+                    supplied: d.supplied,
+                    limit: d.limit,
+                }),
+                RejectionKind::Unknown(_) => None,
+            }
+        }
+    }
+
     impl OpError for Error {
         fn from_body(body: ErrorBody) -> std::result::Result<Self, ErrorBody> {
             match body.reason {
-                Reason::TxRejected => Ok(Error::Rejected { reason: body.error }),
+                Reason::TxRejected => Ok(Error::Rejected {
+                    cause: body.rejection.as_deref().and_then(Cause::from_detail),
+                    reason: body.error,
+                }),
+                Reason::SubmitBusy => Ok(Error::Busy {
+                    message: body.error,
+                }),
                 Reason::SubmitUnavailable => Ok(Error::Unavailable {
                     message: body.error,
                 }),
@@ -380,6 +444,7 @@ mod tests {
             error: "msg".into(),
             reason,
             oldest_retained,
+            rejection: None,
         }
     }
 
@@ -411,7 +476,10 @@ mod tests {
             })
         );
         let e: Error<submit_tx::Error> = classify(body(Reason::TxRejected, None));
-        assert!(matches!(e, Error::Op(submit_tx::Error::Rejected { .. })));
+        assert!(matches!(
+            e,
+            Error::Op(submit_tx::Error::Rejected { cause: None, .. })
+        ));
     }
 
     #[test]

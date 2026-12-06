@@ -36,7 +36,11 @@ impl SubmitService for Ctx {
             SubmitOutcome::Accepted { tx_hash } => {
                 Ok(Response::new(s::SubmitTxResponse { r#ref: tx_hash }))
             }
-            SubmitOutcome::Rejected { reason } => Err(super::status(Error::TxRejected(reason))),
+            SubmitOutcome::Rejected { reason, rejected } => Err(super::status(Error::TxRejected {
+                message: reason,
+                rejected,
+            })),
+            SubmitOutcome::Busy { reason } => Err(super::status(Error::SubmitBusy(reason))),
             SubmitOutcome::Unavailable { reason } => {
                 Err(super::status(Error::SubmitUnavailable(reason)))
             }

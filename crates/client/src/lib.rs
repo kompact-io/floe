@@ -11,7 +11,13 @@ pub use error::{Common, Error, OpError, Result, search_utxos, submit_tx};
 pub use floe_build_info as build;
 
 mod common;
+mod rejection;
+mod search;
+mod sight;
 pub use common::{Backend, Hash28, NetworkArg, TxHash, address_hashes, parse_hex};
+pub use rejection::Rejection;
+pub use search::{PAGE_SIZE, SearchError, search_history, search_live, search_since};
+pub use sight::{CHUNK, Seen, Sighting, sight};
 
 mod scheme;
 pub use scheme::{AnyClient, Scheme, SchemeArgs, connect};

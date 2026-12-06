@@ -37,7 +37,8 @@ use crate::query::ChainPoint;
 /// | `since_too_old` | 410 | search-utxos (with `oldest_retained`) |
 /// | `since_rolled_back` | 409 | search-utxos (with `oldest_retained`) |
 /// | `since_unknown` | 410 | search-utxos |
-/// | `tx_rejected` | 400 | submit-tx |
+/// | `tx_rejected` | 400 | submit-tx (with `rejection`, when recognised) |
+/// | `submit_busy` | 503 | submit-tx |
 /// | `submit_unavailable` | 503 | submit-tx |
 /// | `unimplemented` | 404 | any |
 /// | `internal` | 500 | any |
@@ -54,6 +55,7 @@ pub enum Reason {
     SinceRolledBack,
     SinceUnknown,
     TxRejected,
+    SubmitBusy,
     SubmitUnavailable,
     Unimplemented,
     Internal,
@@ -71,6 +73,7 @@ impl Reason {
             Reason::SinceRolledBack => "since_rolled_back",
             Reason::SinceUnknown => "since_unknown",
             Reason::TxRejected => "tx_rejected",
+            Reason::SubmitBusy => "submit_busy",
             Reason::SubmitUnavailable => "submit_unavailable",
             Reason::Unimplemented => "unimplemented",
             Reason::Internal => "internal",
@@ -87,6 +90,7 @@ impl Reason {
             "since_rolled_back" => Reason::SinceRolledBack,
             "since_unknown" => Reason::SinceUnknown,
             "tx_rejected" => Reason::TxRejected,
+            "submit_busy" => Reason::SubmitBusy,
             "submit_unavailable" => Reason::SubmitUnavailable,
             "unimplemented" => Reason::Unimplemented,
             "internal" => Reason::Internal,
@@ -173,11 +177,206 @@ pub struct ErrorBody {
     )]
     #[cfg_attr(feature = "cbor", n(2))]
     pub oldest_retained: Option<ChainPoint>,
+    /// `tx_rejected` only: what floe recognised as the cause, when it did.
+    /// Absent when the node's wording wasn't recognised -- `error` still
+    /// has it, for humans. See [`RejectionDetail`].
+    /// Boxed: it is rarely present, and `ErrorBody` is returned in `Err`s.
+    #[cfg_attr(
+        feature = "json",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    #[cfg_attr(feature = "cbor", n(3))]
+    pub rejection: Option<Box<RejectionDetail>>,
 }
 
 impl fmt::Display for ErrorBody {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} ({})", self.error, self.reason)
+    }
+}
+
+/// What floe recognised as the cause of a `tx_rejected`.
+///
+/// floe learns this from the node's rejection *text* -- the node
+/// (amaru) flattens its validation errors to strings before floe sees
+/// them. The recognising happens once, in floe-server's `serve::reject`
+/// (a table of named rules, each with a fixture), so no client parses
+/// node wording. A kind this version doesn't know decodes as `Unknown`.
+///
+/// | kind | fields | cured by |
+/// |---|---|---|
+/// | `already_known` | none | nothing: the node has this tx |
+/// | `missing_input` | `tx_hash`, `index` | evidence, not a verdict: spent, or not yet visible to the node |
+/// | `not_yet_valid` | `current_slot`, `valid_from`, `valid_until`? | waiting `valid_from - current_slot` slots. Only sent when waiting can cure it |
+/// | `oversize` | `supplied`?, `limit`? | a smaller tx or script budget |
+///
+/// A rejection floe didn't recognise has no `RejectionDetail` at all.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RejectionKind {
+    AlreadyKnown,
+    MissingInput,
+    NotYetValid,
+    Oversize,
+    /// A kind this version of the crate doesn't know, kept verbatim.
+    Unknown(String),
+}
+
+impl RejectionKind {
+    pub fn as_str(&self) -> &str {
+        match self {
+            RejectionKind::AlreadyKnown => "already_known",
+            RejectionKind::MissingInput => "missing_input",
+            RejectionKind::NotYetValid => "not_yet_valid",
+            RejectionKind::Oversize => "oversize",
+            RejectionKind::Unknown(s) => s,
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "already_known" => RejectionKind::AlreadyKnown,
+            "missing_input" => RejectionKind::MissingInput,
+            "not_yet_valid" => RejectionKind::NotYetValid,
+            "oversize" => RejectionKind::Oversize,
+            other => RejectionKind::Unknown(other.to_string()),
+        }
+    }
+}
+
+impl fmt::Display for RejectionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[cfg(feature = "json")]
+impl Serialize for RejectionKind {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+#[cfg(feature = "json")]
+impl<'de> Deserialize<'de> for RejectionKind {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(RejectionKind::parse(&String::deserialize(d)?))
+    }
+}
+
+#[cfg(feature = "schema")]
+impl JsonSchema for RejectionKind {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "RejectionKind".into()
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        String::json_schema(generator)
+    }
+}
+
+#[cfg(feature = "cbor")]
+impl<C> Encode<C> for RejectionKind {
+    fn encode<W: minicbor::encode::Write>(
+        &self,
+        e: &mut minicbor::Encoder<W>,
+        _ctx: &mut C,
+    ) -> Result<(), minicbor::encode::Error<W::Error>> {
+        e.str(self.as_str())?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "cbor")]
+impl<'b, C> Decode<'b, C> for RejectionKind {
+    fn decode(
+        d: &mut minicbor::Decoder<'b>,
+        _ctx: &mut C,
+    ) -> Result<Self, minicbor::decode::Error> {
+        Ok(RejectionKind::parse(d.str()?))
+    }
+}
+
+/// [`RejectionKind`] and the facts it carries. One flat shape, so a new
+/// kind or field is additive: which fields are set depends on `kind`
+/// (see its table), and a client treats a known kind missing a field it
+/// needs as unrecognised.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[cfg_attr(feature = "cbor", derive(Encode, Decode))]
+pub struct RejectionDetail {
+    #[cfg_attr(feature = "cbor", n(0))]
+    pub kind: RejectionKind,
+    /// `missing_input`: the input's tx hash.
+    #[cfg_attr(
+        feature = "json",
+        serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "crate::ser_hex_opt",
+            deserialize_with = "crate::de_hex_array_opt"
+        )
+    )]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
+    #[cfg_attr(feature = "cbor", n(1), cbor(with = "minicbor::bytes"))]
+    pub tx_hash: Option<crate::TxHash>,
+    /// `missing_input`: the input's output index.
+    #[cfg_attr(
+        feature = "json",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    #[cfg_attr(feature = "cbor", n(2))]
+    pub index: Option<u64>,
+    /// `not_yet_valid`: the node's current slot.
+    #[cfg_attr(
+        feature = "json",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    #[cfg_attr(feature = "cbor", n(3))]
+    pub current_slot: Option<u64>,
+    /// `not_yet_valid`: the first slot the tx is valid in.
+    #[cfg_attr(
+        feature = "json",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    #[cfg_attr(feature = "cbor", n(4))]
+    pub valid_from: Option<u64>,
+    /// `not_yet_valid`: the first slot the tx is no longer valid in, if
+    /// it has an upper bound.
+    #[cfg_attr(
+        feature = "json",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    #[cfg_attr(feature = "cbor", n(5))]
+    pub valid_until: Option<u64>,
+    /// `oversize`: the measured size, in bytes, if the node said.
+    #[cfg_attr(
+        feature = "json",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    #[cfg_attr(feature = "cbor", n(6))]
+    pub supplied: Option<u64>,
+    /// `oversize`: the limit, in bytes, if the node said.
+    #[cfg_attr(
+        feature = "json",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    #[cfg_attr(feature = "cbor", n(7))]
+    pub limit: Option<u64>,
+}
+
+impl RejectionDetail {
+    /// A detail with only `kind` set.
+    pub fn new(kind: RejectionKind) -> Self {
+        Self {
+            kind,
+            tx_hash: None,
+            index: None,
+            current_slot: None,
+            valid_from: None,
+            valid_until: None,
+            supplied: None,
+            limit: None,
+        }
     }
 }
 
@@ -195,6 +394,7 @@ mod tests {
                 height: 3,
                 timestamp: 0,
             }),
+            rejection: None,
         }
     }
 
@@ -208,6 +408,7 @@ mod tests {
             Reason::SinceRolledBack,
             Reason::SinceUnknown,
             Reason::TxRejected,
+            Reason::SubmitBusy,
             Reason::SubmitUnavailable,
             Reason::Unimplemented,
             Reason::Internal,
@@ -235,6 +436,7 @@ mod tests {
                 error: "nope".into(),
                 reason: Reason::NotReady,
                 oldest_retained: None,
+                rejection: None,
             };
             let text = serde_json::to_string(&plain).unwrap();
             assert_eq!(text, r#"{"error":"nope","reason":"not_ready"}"#);
@@ -286,5 +488,65 @@ mod tests {
             let bytes = minicbor::to_vec(&body).unwrap();
             assert_eq!(minicbor::decode::<ErrorBody>(&bytes).unwrap(), body);
         }
+    }
+}
+
+#[cfg(test)]
+mod rejection_tests {
+    use super::*;
+
+    fn missing_input() -> ErrorBody {
+        ErrorBody {
+            error: "rejected by amaru: ...".into(),
+            reason: Reason::TxRejected,
+            oldest_retained: None,
+            rejection: Some(Box::new(RejectionDetail {
+                tx_hash: Some([0xab; 32]),
+                index: Some(1),
+                ..RejectionDetail::new(RejectionKind::MissingInput)
+            })),
+        }
+    }
+
+    #[test]
+    fn kind_names_round_trip() {
+        for k in [
+            RejectionKind::AlreadyKnown,
+            RejectionKind::MissingInput,
+            RejectionKind::NotYetValid,
+            RejectionKind::Oversize,
+        ] {
+            assert_eq!(RejectionKind::parse(k.as_str()), k);
+        }
+        assert_eq!(
+            RejectionKind::parse("from_the_future"),
+            RejectionKind::Unknown("from_the_future".into())
+        );
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn json_round_trips_and_omits_unset_fields() {
+        let body = missing_input();
+        let text = serde_json::to_string(&body).unwrap();
+        assert!(text.contains(r#""kind":"missing_input""#), "{text}");
+        assert!(!text.contains("current_slot"), "{text}");
+        assert_eq!(serde_json::from_str::<ErrorBody>(&text).unwrap(), body);
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn json_without_a_rejection_is_unchanged() {
+        let body: ErrorBody =
+            serde_json::from_str(r#"{"error":"x","reason":"tx_rejected"}"#).unwrap();
+        assert_eq!(body.rejection, None);
+    }
+
+    #[cfg(feature = "cbor")]
+    #[test]
+    fn cbor_round_trips() {
+        let body = missing_input();
+        let bytes = minicbor::to_vec(&body).unwrap();
+        assert_eq!(minicbor::decode::<ErrorBody>(&bytes).unwrap(), body);
     }
 }

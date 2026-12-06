@@ -39,13 +39,13 @@
               inherit src;
               strictDeps = true;
               pname = "floe-workspace";
-              version = "0.1.0";
+              version = "0.1.1";
               cargoToml = ./Cargo.toml;
               cargoLock = ./Cargo.lock;
             } // extraArgs;
             cargoArtifacts = craneLib.buildDepsOnly commonArgs;
             mkPkg = { pname, cargoExtraArgs }:
-              craneLib.buildPackage (commonArgs // revEnv // { inherit pname cargoArtifacts cargoExtraArgs; version = "0.1.0"; });
+              craneLib.buildPackage (commonArgs // revEnv // { inherit pname cargoArtifacts cargoExtraArgs; version = "0.1.1"; });
           in
           rec {
             inherit commonArgs cargoArtifacts craneLib;
@@ -74,7 +74,7 @@
         ]);
         wasmCommonArgs = native.commonArgs // {
           pname = "floe-client-wasm";
-          version = "0.1.0";
+          version = "0.1.1";
           CARGO_BUILD_TARGET = "wasm32-unknown-unknown";
           cargoExtraArgs = "--locked -p floe-client --lib --no-default-features --features http-json,http-cbor";
           doCheck = false;

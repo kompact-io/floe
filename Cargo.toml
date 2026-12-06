@@ -21,7 +21,7 @@ members = [
 name = "floe-workspace"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Minimal Cardano UTxO index (mini-index) and its clients"
 
