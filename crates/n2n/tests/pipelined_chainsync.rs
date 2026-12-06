@@ -24,7 +24,7 @@ use amaru_ouroboros_traits::stores::chain_store::{
 };
 use floe_n2n::client::Client;
 use floe_n2n::pipeline::HeaderEvent;
-use pallas_network::facades::PeerServer;
+use pallas_network::facades::{DEFAULT_HANDSHAKE_TIMEOUT, PeerServer};
 use pallas_network::miniprotocols::Point as PallasPoint;
 use pallas_network::miniprotocols::chainsync::{ClientRequest, HeaderContent, Tip as PallasTip};
 use tokio::net::TcpListener;
@@ -88,7 +88,7 @@ async fn run_mock_peer(
     chain: Vec<amaru_kernel::cardano::network_block::EncodedTestBlock>,
     reorg: Option<Reorg>,
 ) -> anyhow::Result<()> {
-    let server = PeerServer::accept(&listener, MAGIC).await?;
+    let server = PeerServer::accept_with_timeout(&listener, MAGIC, DEFAULT_HANDSHAKE_TIMEOUT).await?;
     let PeerServer {
         mut chainsync,
         mut blockfetch,

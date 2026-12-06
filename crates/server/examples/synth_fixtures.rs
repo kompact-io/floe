@@ -179,7 +179,7 @@ fn main() -> anyhow::Result<()> {
     };
 
     let txs = [tx0, tx1];
-    let body_parts =
+    let (body_parts, _tx_ids) =
         BlockBodyBuilder::try_from_iter(&txs, &BlockBuilderConstraints::unlimited())?.finalize()?;
     let BlockBodyCommitment {
         hash: block_body_hash,
