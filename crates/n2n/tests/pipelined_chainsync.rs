@@ -88,7 +88,8 @@ async fn run_mock_peer(
     chain: Vec<amaru_kernel::cardano::network_block::EncodedTestBlock>,
     reorg: Option<Reorg>,
 ) -> anyhow::Result<()> {
-    let server = PeerServer::accept_with_timeout(&listener, MAGIC, DEFAULT_HANDSHAKE_TIMEOUT).await?;
+    let server =
+        PeerServer::accept_with_timeout(&listener, MAGIC, DEFAULT_HANDSHAKE_TIMEOUT).await?;
     let PeerServer {
         mut chainsync,
         mut blockfetch,
