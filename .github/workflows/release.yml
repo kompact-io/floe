@@ -1,102 +1,184 @@
 name: Release
 
-# Tags only (v1.2.3-style) -- this builds release binaries and publishes
-# them to a GitHub Release, not a general CI-on-every-push gate.
+# Pushing a `v*` tag builds prebuilt `floe` binaries and publishes them to a
+# GitHub Release.
+#
+# Consumers pin the asset URL and sha256, so an asset is NEVER replaced
+# under an existing tag: the publish job refuses if the release already
+# exists, and `gh release create` has no overwrite. To fix a bad release,
+# cut a new tag.
+#
+# Assets:
+#   floe-<version>-linux-x86_64.tar.gz   floe-<version>-linux-x86_64/bin/floe
+#   floe-<version>-linux-aarch64.tar.gz  floe-<version>-linux-aarch64/bin/floe
+#   floe-nix-<version>-x86_64-unknown-linux-gnu   (best-effort; only runs
+#                                        where Nix is installed -- its ELF
+#                                        interpreter is in /nix/store)
+#   SHA256SUMS                           covers every asset attached
+#
+# `<version>` is the tag without its leading `v`.
 on:
   push:
     tags:
-      - "v*.*.*"
+      - "v*"
 
 permissions:
   contents: write
 
+env:
+  # Dated nightly, near flake.lock's fenix rev (2026-12-05). Needed only
+  # for the workspace's own toolchain expectations; bump alongside fenix.
+  NIGHTLY: nightly-2026-12-04
+
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: DeterminateSystems/nix-installer-action@main
       - uses: DeterminateSystems/magic-nix-cache-action@main
+        with:
+          use-flakehub: false
       # fmt/clippy run with --all-targets (see flake.nix), so they also
       # type-check the lib's tests; this runs them for real.
       - run: nix build .#checks.x86_64-linux.fmt .#checks.x86_64-linux.clippy -L
-      # floe-integration finds the `floe`/`floe-client` binaries by hand-
-      # rolled path (`target/release/<bin>`), not via Cargo's dependency
-      # graph -- so nothing otherwise guarantees they're already built
-      # before its tests run in the same `cargo test` invocation. Building
-      # the whole workspace first makes that explicit instead of relying
-      # on incidental build ordering.
-      - run: nix develop -c cargo build --release --workspace
-      - run: nix develop -c cargo test --release
+      # floe-integration spawns prebuilt binaries from target/; build them
+      # first or it tests a stale server (see CLAUDE.md).
+      - run: nix develop -c cargo build --release --workspace --bins
+      - run: nix develop -c cargo test --release --workspace
 
+  # Portable binaries: built natively on the oldest Ubuntu runner so the
+  # glibc requirement (<= 2.35) is as low as GitHub offers.
   build:
     needs: verify
-    runs-on: ubuntu-latest
+    timeout-minutes: 90
     strategy:
+      fail-fast: true
       matrix:
         include:
-          - flake_attr: floe
-            asset_name: floe-x86_64-unknown-linux-gnu
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version from tag, checked against Cargo.toml
+        id: ver
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          cargo_ver=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version *= *"\(.*\)"/\1/p}' Cargo.toml)
+          # Allow a prerelease suffix on the tag (v0.2.0-rc1 vs 0.2.0).
+          if [ "${ver%%-*}" != "$cargo_ver" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match workspace version $cargo_ver"
+            exit 1
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential pkg-config
+      - run: |
+          rustup toolchain install "$NIGHTLY" --profile minimal
+          rustup default "$NIGHTLY"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.arch }}
+      - name: Build
+        env:
+          # Overrides .cargo/config.toml's unstable dev flags
+          # (-Zshare-generics, -Zthreads): not wanted in a shipped binary.
+          RUSTFLAGS: ""
+          # jemalloc's bundled configure probes at -O0 and aborts under
+          # _FORTIFY_SOURCE-by-default hosts without this.
+          CFLAGS: -O2
+        run: cargo build --release --locked -p floe-server --bin floe
+      - name: Check portability
+        run: |
+          bin=target/release/floe
+          ldd "$bin"
+          if ldd "$bin" | grep -q /nix; then echo "::error::binary links into /nix"; exit 1; fi
+          max=$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+          echo "max glibc symbol version: $max"
+          [ "$(printf '%s\n' "$max" GLIBC_2.35 | sort -V | tail -1)" = GLIBC_2.35 ]
+          "$bin" --version
+      - name: Package
+        run: |
+          name="floe-${{ steps.ver.outputs.version }}-linux-${{ matrix.arch }}"
+          mkdir -p "dist/$name/bin"
+          cp target/release/floe "dist/$name/bin/floe"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          rm -rf "dist/$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: floe-linux-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  # Best-effort: does not gate the release (see `publish`).
+  build-nix:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: DeterminateSystems/nix-installer-action@main
       - uses: DeterminateSystems/magic-nix-cache-action@main
-      - run: nix build .#${{ matrix.flake_attr }} -L
+        with:
+          use-flakehub: false
+      - run: nix build .#floe -L
       - run: |
+          ver="${GITHUB_REF_NAME#v}"
           mkdir -p dist
-          cp result/bin/floe "dist/${{ matrix.asset_name }}"
-          sha256sum "dist/${{ matrix.asset_name }}" > "dist/${{ matrix.asset_name }}.sha256"
+          cp result/bin/floe "dist/floe-nix-${ver}-x86_64-unknown-linux-gnu"
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.asset_name }}
+          name: floe-nix
           path: dist/*
+          if-no-files-found: error
 
-  # Builds the Litestream VFS loadable extension (serve-mode's --vfs-extension)
-  # from litestream's own source -- nixpkgs only packages its CLI, not this.
-  # Recipe is litestream's own Makefile `vfs-linux-amd64` target, verified
-  # against a real `litestream replicate` + `floe serve` round-trip on
-  # 2026-10-08 (see PLAN.md); pinned to a tagged release, not main, so this
-  # doesn't silently change out from under us.
-  build-litestream-vfs:
-    needs: verify
+  publish:
+    needs: [build, build-nix]
+    # The portable builds must succeed; the Nix asset is attached only if
+    # it was produced.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
-    env:
-      LITESTREAM_REF: v0.5.17
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-        with:
-          repository: benbjohnson/litestream
-          ref: ${{ env.LITESTREAM_REF }}
-          path: litestream-src
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: litestream-src/go.mod
-      - name: Build the VFS loadable extension
-        working-directory: litestream-src
+      - name: Refuse to touch an existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          mkdir -p dist
-          go build -tags vfs,SQLITE3VFS_LOADABLE_EXT -o dist/litestream-vfs-linux-amd64.a -buildmode=c-archive ./cmd/litestream-vfs
-          cp dist/litestream-vfs-linux-amd64.h src/litestream-vfs.h
-          gcc -DSQLITE3VFS_LOADABLE_EXT -g -fPIC -shared -o dist/litestream-vfs-linux-amd64.so \
-            src/litestream-vfs.c dist/litestream-vfs-linux-amd64.a -lpthread -ldl -lm
-      - run: |
-          mkdir -p dist
-          cp litestream-src/dist/litestream-vfs-linux-amd64.so dist/
-          sha256sum dist/litestream-vfs-linux-amd64.so > dist/litestream-vfs-linux-amd64.so.sha256
-      - uses: actions/upload-artifact@v4
-        with:
-          name: litestream-vfs-linux-amd64.so
-          path: dist/*
-
-  release:
-    needs: [build, build-litestream-vfs]
-    runs-on: ubuntu-latest
-    steps:
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "::error::release $GITHUB_REF_NAME already exists; assets are never re-uploaded. Cut a new tag."
+            exit 1
+          fi
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*
-          generate_release_notes: true
+      - name: Checksums
+        working-directory: dist
+        run: |
+          ls -l
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          pre=""
+          case "$GITHUB_REF_NAME" in *-*) pre="--prerelease";; esac
+          cat > notes.md <<'EOF'
+          Prebuilt `floe` for Linux (glibc >= 2.35). Verify with `SHA256SUMS`.
+
+          Stable interface (changes are called out here):
+          - `floe run --magic --db --seed --peer --amaru-submit-api --grpc --http --http-json --http-cbor --metrics`
+          - `GET /health` on the metrics listener: `.run.phase`, `.run.block_no`, `.run.peer_tip_block_no`
+          - seed archive: a zstd tarball of `floe-seed/tables/tvar`
+
+          `floe-nix-*` is a Nix-store-linked build: it only runs where Nix is installed.
+          EOF
+          gh release create "$GITHUB_REF_NAME" $pre \
+            --verify-tag --generate-notes --notes-file notes.md \
+            dist/*
