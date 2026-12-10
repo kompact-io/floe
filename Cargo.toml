@@ -9,6 +9,10 @@ members = [
   "crates/integration",
   "crates/server",
 ]
+# Its own workspace and lockfile: amaru-stores' rocksdb links jemalloc 0.6 (amaru's pin),
+# floe-server links 0.7, and cargo allows one `links = "jemalloc"` per lockfile. It tracks
+# amaru's dependencies, not floe's, and is meant to move to amaru's tree.
+exclude = ["crates/devnet-seed"]
 
 # crane (flake.nix) can't infer a name/version from this manifest the way
 # it does for a single package -- there's no `[package]` table here, only
