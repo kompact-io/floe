@@ -9,8 +9,8 @@ name: Release
 # cut a new tag.
 #
 # Assets:
-#   floe-<version>-linux-x86_64.tar.gz   floe-<version>-linux-x86_64/bin/floe
-#   floe-<version>-linux-aarch64.tar.gz  floe-<version>-linux-aarch64/bin/floe
+#   floe-<version>-linux-x86_64.tar.gz   floe-<version>-linux-x86_64/bin/{floe,floe-devnet-seed}
+#   floe-<version>-linux-aarch64.tar.gz  floe-<version>-linux-aarch64/bin/{floe,floe-devnet-seed}
 #   floe-nix-<version>-x86_64-unknown-linux-gnu   (best-effort; only runs
 #                                        where Nix is installed -- its ELF
 #                                        interpreter is in /nix/store)
@@ -36,17 +36,23 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - uses: DeterminateSystems/nix-installer-action@main
-      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential pkg-config libclang-dev protobuf-compiler
+      - run: |
+          rustup toolchain install "$NIGHTLY" --profile minimal --component rustfmt --component clippy
+          rustup default "$NIGHTLY"
+      - uses: Swatinem/rust-cache@v2
         with:
-          use-flakehub: false
-      # fmt/clippy run with --all-targets (see flake.nix), so they also
-      # type-check the lib's tests; this runs them for real.
-      - run: nix build .#checks.x86_64-linux.fmt .#checks.x86_64-linux.clippy -L
+          key: verify
+      # Keep release verification on the standard Ubuntu/Rust path. Nix
+      # package builds remain in build-nix below.
+      - run: cargo fmt --all -- --check
+      - run: cargo fmt --manifest-path crates/devnet-seed/Cargo.toml -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       # floe-integration spawns prebuilt binaries from target/; build them
       # first or it tests a stale server (see CLAUDE.md).
-      - run: nix develop -c cargo build --release --workspace --bins
-      - run: nix develop -c cargo test --release --workspace
+      - run: cargo build --release --locked --workspace --bins
+      - run: cargo test --release --locked --workspace
+      - run: cargo test --release --locked --manifest-path crates/devnet-seed/Cargo.toml
 
   # Portable binaries: built natively on the oldest Ubuntu runner so the
   # glibc requirement (<= 2.35) is as low as GitHub offers.
@@ -90,21 +96,26 @@ jobs:
           # jemalloc's bundled configure probes at -O0 and aborts under
           # _FORTIFY_SOURCE-by-default hosts without this.
           CFLAGS: -O2
-        run: cargo build --release --locked -p floe-server --bin floe
+        run: |
+          cargo build --release --locked -p floe-server --bin floe
+          cargo build --release --locked --manifest-path crates/devnet-seed/Cargo.toml
       - name: Check portability
         run: |
           bin=target/release/floe
+          seed_bin=crates/devnet-seed/target/release/floe-devnet-seed
           ldd "$bin"
           if ldd "$bin" | grep -q /nix; then echo "::error::binary links into /nix"; exit 1; fi
           max=$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
           echo "max glibc symbol version: $max"
           [ "$(printf '%s\n' "$max" GLIBC_2.35 | sort -V | tail -1)" = GLIBC_2.35 ]
           "$bin" --version
+          "$seed_bin" --version
       - name: Package
         run: |
           name="floe-${{ steps.ver.outputs.version }}-linux-${{ matrix.arch }}"
           mkdir -p "dist/$name/bin"
           cp target/release/floe "dist/$name/bin/floe"
+          cp crates/devnet-seed/target/release/floe-devnet-seed "dist/$name/bin/floe-devnet-seed"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           rm -rf "dist/$name"
       - uses: actions/upload-artifact@v4
@@ -170,7 +181,8 @@ jobs:
           pre=""
           case "$GITHUB_REF_NAME" in *-*) pre="--prerelease";; esac
           cat > notes.md <<'EOF'
-          Prebuilt `floe` for Linux (glibc >= 2.35). Verify with `SHA256SUMS`.
+          Prebuilt `floe` and `floe-devnet-seed` for Linux (glibc >= 2.35).
+          Verify with `SHA256SUMS`.
 
           Stable interface (changes are called out here):
           - `floe run --magic --db --seed --peer --amaru-submit-api --grpc --http --http-json --http-cbor --metrics`
