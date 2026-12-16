@@ -8,8 +8,8 @@
 //!
 //! The commit comes from the flake (`FLOE_REV`: `self.rev`, or
 //! `self.dirtyRev` when the tree is dirty), else from `git`, else it's
-//! unknown -- see `build.rs`. `-dirty` follows git's `describe --dirty`
-//! convention: tracked files differ from the commit.
+//! unknown -- see `build.rs`. Only the flake appends `-dirty`; a plain
+//! `cargo build` reports the commit alone.
 //!
 //! For logs and display only. Clients shouldn't branch on it: what a
 //! server supports shows in its responses (typed errors, optional
@@ -18,8 +18,8 @@
 /// The workspace version (`Cargo.toml`).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The full git commit, with `-dirty` appended if the tree had
-/// uncommitted changes to tracked files. `None` when unknown.
+/// The full git commit, `-dirty` appended if the flake built a dirty
+/// tree. `None` when unknown.
 pub const REV: Option<&str> = option_env!("FLOE_REV");
 
 /// `VERSION` plus the abbreviated commit: `0.1.0 (abc1234)`,

@@ -4,9 +4,8 @@
 //! 1. `FLOE_REV`, if set. The flake sets it from `self.rev`, or
 //!    `self.dirtyRev` (`<rev>-dirty`) for a dirty tree. A Nix build has
 //!    no `.git` to ask.
-//! 2. `git rev-parse HEAD`, with `-dirty` appended when tracked files
-//!    differ from `HEAD` -- the same rule as `git describe --dirty`
-//!    (untracked files don't count).
+//! 2. `git rev-parse HEAD`, if this is floe's own checkout. No `-dirty`:
+//!    detecting it means rebuilding on every source edit. Nix supplies it.
 //! 3. Neither: unknown.
 //!
 //! Emits `FLOE_REV` (when known) and `FLOE_VERSION_LINE`, the one
@@ -29,39 +28,26 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-fn rev_from_git(dir: &Path) -> Option<String> {
-    let rev = git(dir, &["rev-parse", "HEAD"])?;
-    // `git diff-index` only compares against what the index knows; a
-    // `update-index --refresh` first stops a touched-but-unchanged file
-    // from reading as dirty.
-    let _ = git(dir, &["update-index", "-q", "--refresh"]);
-    let clean = Command::new("git")
-        .current_dir(dir)
-        .args(["diff-index", "--quiet", "HEAD", "--"])
-        .status()
-        .ok()?
-        .success();
-    Some(if clean { rev } else { format!("{rev}-dirty") })
+/// Whether `dir` is inside floe's own checkout. A vendored copy has no
+/// repo, or sits inside the consumer's, whose commit isn't ours.
+fn in_own_checkout(dir: &Path, workspace: &Path) -> bool {
+    let top =
+        git(dir, &["rev-parse", "--show-toplevel"]).and_then(|t| Path::new(&t).canonicalize().ok());
+    top.is_some() && top == workspace.canonicalize().ok()
 }
 
-/// Reruns when the commit or the working tree may have changed. The
-/// workspace's own sources are watched so the dirty flag follows edits;
-/// `target/` is outside them.
-fn watch_git(dir: &Path, workspace: &Path) {
-    if let Some(git_dir) = git(dir, &["rev-parse", "--absolute-git-dir"]) {
-        let git_dir = PathBuf::from(git_dir);
-        println!("cargo:rerun-if-changed={}", git_dir.join("HEAD").display());
-        println!("cargo:rerun-if-changed={}", git_dir.join("index").display());
-        if let Some(r) = git(dir, &["symbolic-ref", "-q", "HEAD"]) {
-            println!("cargo:rerun-if-changed={}", git_dir.join(r).display());
+/// Reruns when the checked-out commit may have changed, not on source
+/// edits. `--git-path` resolves to the common dir in a linked worktree.
+/// `refs/heads` rather than the one ref: a ref may be packed or loose,
+/// and cargo treats a missing path as always changed.
+fn watch_git(dir: &Path) {
+    for p in ["HEAD", "packed-refs", "refs/heads"] {
+        if let Some(path) = git(dir, &["rev-parse", "--git-path", p]) {
+            let path = dir.join(path);
+            if path.exists() {
+                println!("cargo:rerun-if-changed={}", path.display());
+            }
         }
-        println!(
-            "cargo:rerun-if-changed={}",
-            git_dir.join("packed-refs").display()
-        );
-    }
-    for p in ["crates", "nix", "Cargo.toml", "Cargo.lock", "flake.nix"] {
-        println!("cargo:rerun-if-changed={}", workspace.join(p).display());
     }
 }
 
@@ -73,8 +59,12 @@ fn main() {
     let rev = match std::env::var("FLOE_REV") {
         Ok(r) if !r.is_empty() => Some(r),
         _ => {
-            watch_git(&manifest, &workspace);
-            rev_from_git(&manifest)
+            if in_own_checkout(&manifest, &workspace) {
+                watch_git(&manifest);
+                git(&manifest, &["rev-parse", "HEAD"])
+            } else {
+                None
+            }
         }
     };
 
